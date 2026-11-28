@@ -12,7 +12,10 @@
 // BRS; workspace decision 0100, question 7). `policy.amount` is in that
 // token's base units: 1 USDC is 1e6, 1 BRS on Base 1e6, 1 pBRL on Base
 // Sepolia 1e18. The factory enforces access control: only authorized callers
-// can create escrows. The deployer is auto-authorized.
+// can create escrows. The owner (the company Safe on mainnet) is named in the
+// constructor with the first callers, and the deployer gets no role unless
+// listed (workspace decision 0101; the Base Sepolia factory of 2026-11-26
+// predates this and authorized its deployer).
 
 import {
   Contract as EthContract,
@@ -175,7 +178,13 @@ export class CofferdamEscrowFactoryClient {
     return { txHash: sent.hash }
   }
 
-  /** Owner transfers factory ownership. */
+  /**
+   * Owner nominates the next owner: the first of two steps. The nominee takes
+   * ownership with the factory's `acceptOwnership` (not in this client; the
+   * company Safe proposes it), and zero withdraws a nomination. On the Base
+   * Sepolia factory of 2026-11-26, which predates the two-step transfer, this
+   * call moves ownership at once.
+   */
   async transferOwnership(newOwner: string, opts: TxOptions = {}): Promise<{ txHash: string }> {
     const sent = await this.contract.transferOwnership(newOwner)
     opts.onSent?.(sent.hash)

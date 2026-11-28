@@ -12,11 +12,14 @@ import { Interface } from 'ethers'
 import { COFFERDAM_ESCROW_FACTORY_ABI } from '../src/escrow/CofferdamEscrowFactoryClient'
 import { COFFERDAM_SPOT_ESCROW_ABI } from '../src/escrow/CofferdamSpotEscrowClient'
 
-const ARTIFACTS = join(__dirname, '..', '..', '..', '..', 'base-contracts', 'artifacts', 'contracts', 'enterprise', 'escrow')
+// The escrows live in base-contracts' contracts/escrow/ since decision 0109; a
+// checkout from before it still builds them under contracts/enterprise/escrow/.
+const CONTRACTS = join(__dirname, '..', '..', '..', '..', 'base-contracts', 'artifacts', 'contracts')
+const ARTIFACT_DIRS = [join(CONTRACTS, 'escrow'), join(CONTRACTS, 'enterprise', 'escrow')]
 
 function artifact(name: string): Interface | null {
-  const file = join(ARTIFACTS, `${name}.sol`, `${name}.json`)
-  if (!existsSync(file)) return null
+  const file = ARTIFACT_DIRS.map((dir) => join(dir, `${name}.sol`, `${name}.json`)).find((f) => existsSync(f))
+  if (!file) return null
   return new Interface((JSON.parse(readFileSync(file, 'utf8')) as { abi: unknown[] }).abi as string[])
 }
 
