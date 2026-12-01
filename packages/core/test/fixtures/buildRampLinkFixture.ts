@@ -4,7 +4,7 @@
 // on every run and fails on any drift; `WRITE_RAMP_LINK_FIXTURE=1 yarn test
 // rampLink` rewrites it. Test keys only (the handle fixture's phrase).
 
-import { hexlify, id, keccak256, toUtf8Bytes, TypedDataEncoder } from 'ethers'
+import { getAddress, hexlify, id, keccak256, toUtf8Bytes, TypedDataEncoder } from 'ethers'
 import {
   deriveHandleEpochKeys,
   deriveSelfAddress,
@@ -17,7 +17,7 @@ import {
   signRampLink,
   type RampLink,
 } from '../../src/index.js'
-import { FIXTURE_PHRASE } from './buildHandleFixture.js'
+import { FIXTURE_ANCHOR_ADDRESS, FIXTURE_PHRASE } from './buildHandleFixture.js'
 import { FIXTURE_ONE_TIME_FACTORY } from './oneTimeFactory.js'
 
 /** The chain money lands on in the fixture: Base. */
@@ -37,15 +37,19 @@ export function buildRampLinkFixture() {
   const { keys, ephemeral } = rampFixtureKeys()
   const self = deriveSelfAddress({ selfDerivationSeed: keys.selfDerivationSeed, metaAddress: keys.metaAddress, factory: FIXTURE_ONE_TIME_FACTORY, slot: 0, index: 7 })
   const link: RampLink = {
+    role: 'funding',
     account: self.account,
     ephemeralPublicKey: hexlify(self.ephemeralPublicKey),
     sharedSecretHash: hexlify(self.sharedSecretHash),
     metaAddress: hexlify(keys.metaAddress),
+    handleChainId: RAMP_FIXTURE_CHAIN_ID,
+    anchor: getAddress(FIXTURE_ANCHOR_ADDRESS),
     handleId: handleId('ana'),
     serial: 1,
     person: testValue('person'),
     provider: 'cdp-onramp',
     providerRef: 'sandbox-00000000-0000-4000-8000-000000000000',
+    test: true,
     nonce: testValue('nonce'),
     expiresAt: 1_900_000_000,
   }
@@ -64,6 +68,6 @@ export function buildRampLinkFixture() {
     },
     link,
     digest: rampLinkDigest(RAMP_FIXTURE_CHAIN_ID, link),
-    signatures: signRampLink({ chainId: RAMP_FIXTURE_CHAIN_ID, link, handlePrivateKey: keys.handleKey.privateKey, ephemeralPrivateKey: ephemeral }),
+    signatures: signRampLink({ chainId: RAMP_FIXTURE_CHAIN_ID, link, owner: keys.handleKey.address, factory: FIXTURE_ONE_TIME_FACTORY, handlePrivateKey: keys.handleKey.privateKey, ephemeralPrivateKey: ephemeral }),
   }
 }

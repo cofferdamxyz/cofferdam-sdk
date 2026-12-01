@@ -11,9 +11,13 @@
     "separator": "0x40568013e07902e97e8141a73c3773c4ddd6bca83687b5c9984ed0ce9631b5ba"
   },
   "type": {
-    "typeString": "RampLink(address account,bytes ephemeralPublicKey,bytes32 sharedSecretHash,bytes metaAddress,bytes32 handleId,uint64 serial,bytes32 person,string provider,string providerRef,bytes32 nonce,uint64 expiresAt)",
-    "typeHash": "0x915c32f705b7e18674a587bdfaa3866b60b4e31e48f323cab0dab2731c6f79d4",
+    "typeString": "RampLink(string role,address account,bytes ephemeralPublicKey,bytes32 sharedSecretHash,bytes metaAddress,uint64 handleChainId,address anchor,bytes32 handleId,uint64 serial,bytes32 person,string provider,string providerRef,bool test,bytes32 nonce,uint64 expiresAt)",
+    "typeHash": "0xef592a7f1d29b806c17561dab3d1a57199d552e7bd08baea76efb75bea598e3d",
     "fields": [
+      {
+        "name": "role",
+        "type": "string"
+      },
       {
         "name": "account",
         "type": "address"
@@ -29,6 +33,14 @@
       {
         "name": "metaAddress",
         "type": "bytes"
+      },
+      {
+        "name": "handleChainId",
+        "type": "uint64"
+      },
+      {
+        "name": "anchor",
+        "type": "address"
       },
       {
         "name": "handleId",
@@ -51,6 +63,10 @@
         "type": "string"
       },
       {
+        "name": "test",
+        "type": "bool"
+      },
+      {
         "name": "nonce",
         "type": "bytes32"
       },
@@ -70,21 +86,25 @@
     "ephemeralPrivateKey": "0x0bbbf8cdbbca09eeb99347a4f63446e12e271a2a465a1ade7d8e003e3660e9d1"
   },
   "link": {
+    "role": "funding",
     "account": "0x37306fc59a90A743287BAd4665652f123622CD93",
     "ephemeralPublicKey": "0x0250b2a3a51d914c8c90fcc87a0a22dd16ed122c7865f404f12477dfd7ee095bf9",
     "sharedSecretHash": "0x45f46df1fd57cd1f5aba9a9d08ef1d959b11076c3c8294646181afbf2e4a50a2",
     "metaAddress": "0x0325c22d6f82572c555cce1fa2aeffca4574a9723f2a137959269990cab94cdf0e027fd994366de012642b860ff31ff24ab56e9bbf785c9681e6f3d1a9803d959c45",
+    "handleChainId": 8453,
+    "anchor": "0x3A0D2850C6b47797b58eD067ceC117660D93DA70",
     "handleId": "0x5e86daf1c99f36f82a65adaa1402b04e43da13e329aae43aa512537dc783267c",
     "serial": 1,
     "person": "0x35eae1fe5e4ba8d14de305fc639c8381a1a0ecf2609339e64b975a29a3985fdd",
     "provider": "cdp-onramp",
     "providerRef": "sandbox-00000000-0000-4000-8000-000000000000",
+    "test": true,
     "nonce": "0xc60d5776807fe7804133d15db5b1030d6bf2e12f937467844090025c3a5156ac",
     "expiresAt": 1900000000
   },
-  "digest": "0x458645d242e6379327de3911a452f35a638c88cb9b16cc9a109c954d01199de0",
+  "digest": "0x1bc8fdb29cfcd85767654fd20e696292a15578315bf29574a1b27575f522df46",
   "signatures": {
-    "handleSignature": "0x314c5c5cff01c25a0ee50990031c3700ab996f9a65b2558ab0d9476f0934500f5ab4e8d1270df86f575247f377a6549fae5057b9a0768fe908912d8a6522e77d1b",
-    "ephemeralSignature": "0x5e64589e5298886ef8ec31a7edb368bdd50ce14de01d46cd85fe3ce777cf56f85836b42328fba4e7aa82e0600e60fa0c1f01cf3d123b711301ec51de6ca4c6f81c"
+    "handleSignature": "0xcbef188dcf682ce39e0a3600f0f7c5e5196ff1dfc3908828ce3f3598d239fcfc476790898ce00b934320812fcda4b4eecd1b8dccfd4366d1a445909b3f4d70bb1c",
+    "ephemeralSignature": "0x169c946ff0dfcb46da19a48f2868a831d8412b6059f13678ea58fd957ad420db6f7985b4d36c26313287cd29d1bdd8fa4bc1c8fbb1e9881fd9ba4612e3c40db91b"
   }
 }
