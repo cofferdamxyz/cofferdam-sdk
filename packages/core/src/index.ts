@@ -291,6 +291,19 @@ export {
   type StealthAnnouncement,
   type StealthMatch,
 } from './identity/stealth.js'
+// The ramp-link statement (workspace decision 0100 rule 5): proposed, not frozen
+export {
+  checkRampLink,
+  rampLinkDomain,
+  rampLinkDigest,
+  signRampLink,
+  rampLinkSigners,
+  RAMP_LINK_DOMAIN_NAME,
+  RAMP_LINK_DOMAIN_VERSION,
+  RAMP_LINK_TYPES,
+  type RampLink,
+  type RampLinkSignatures,
+} from './identity/rampLink.js'
 export {
   createHandshakeHalf,
   createHandshakeReply,
