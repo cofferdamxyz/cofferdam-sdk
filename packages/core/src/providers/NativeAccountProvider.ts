@@ -155,9 +155,10 @@ const ACCOUNT_ABI = [
   `function addAuthority(address newModule, bytes newConfig, ${PERMISSION_TUPLE} permission) returns (uint256 authorityId)`,
   'function revokeAuthority(uint256 targetId)',
   'function execute(address target, uint256 value, bytes data) external',
+  'function executeBatch(address[] targets, uint256[] values, bytes[] data) external',
 ] as const
 
-/** Encoder for the account execute calldata (addAuthority / revokeAuthority / execute). */
+/** Encoder for the account execute calldata (addAuthority / revokeAuthority / execute / executeBatch). */
 const ACCOUNT_IFACE = new Interface(ACCOUNT_ABI as unknown as string[])
 
 /** Minimal EntryPoint ABI — only the surface this provider calls. */
@@ -405,6 +406,29 @@ interface ResolvedConfig {
 }
 
 /** Parameters for an account-routed transaction. */
+/** One call of a batch (`NativeAccountProvider.sendBatch`). */
+export interface NativeBatchCall {
+  to: string
+  data?: string | undefined
+  value?: bigint | undefined
+}
+
+/** What a batch takes besides its calls: the same overrides as `NativeTxRequest`. */
+export type NativeBatchOptions = Omit<NativeTxRequest, 'to' | 'data' | 'value'>
+
+/**
+ * The account's `executeBatch(targets, values, data)` calldata for `calls`, in order. The account runs them in one
+ * transaction and reverts all of them when any reverts (`CofferdamAccount4337.executeBatch`).
+ */
+export function encodeExecuteBatch(calls: readonly NativeBatchCall[]): string {
+  if (calls.length === 0) throw new RangeError('[cofferdam-sdk] executeBatch: a batch holds at least one call')
+  return ACCOUNT_IFACE.encodeFunctionData('executeBatch', [
+    calls.map((c) => c.to),
+    calls.map((c) => c.value ?? 0n),
+    calls.map((c) => c.data ?? '0x'),
+  ])
+}
+
 export interface NativeTxRequest {
   to: string
   data?: string
@@ -725,6 +749,27 @@ export class NativeAccountProvider implements CofferdamProvider {
    * did not run, or its receipt cannot be read in time (`unknown`).
    */
   async sendTransaction(req: NativeTxRequest): Promise<TransactionReceipt> {
+    // ── Build the callData: account.execute(target, value, data) ───────────
+    const executeData = ACCOUNT_IFACE.encodeFunctionData('execute', [
+      req.to,
+      req.value ?? 0n,
+      req.data ?? '0x',
+    ])
+    return this.sendCallData(executeData, req)
+  }
+
+  /**
+   * `sendTransaction` for several calls in one UserOperation: the callData is
+   * `account.executeBatch(targets, values, data)` (`encodeExecuteBatch`), so
+   * the calls land in one transaction, in order, or none does. Same signing,
+   * sponsorship, relay and receipt rules as `sendTransaction`.
+   */
+  async sendBatch(calls: readonly NativeBatchCall[], opts: NativeBatchOptions = {}): Promise<TransactionReceipt> {
+    return this.sendCallData(encodeExecuteBatch(calls), opts)
+  }
+
+  /** Signs and submits one UserOperation whose callData is `callData` (an `execute` or `executeBatch`). */
+  private async sendCallData(callData: string, req: NativeBatchOptions): Promise<TransactionReceipt> {
     const accountAddress = await this.getAccountAddress()
     const deployed = await this.isDeployed()
     const viaRelayer = Boolean(this.config.relayerUrl)
@@ -757,13 +802,6 @@ export class NativeAccountProvider implements CofferdamProvider {
 
     const entryPoint = new EthContract(this.config.contracts.entryPoint, ENTRY_POINT_ABI as unknown as string[], this.chainProvider)
 
-    // ── Build the callData: account.execute(target, value, data) ───────────
-    const executeData = ACCOUNT_IFACE.encodeFunctionData('execute', [
-      req.to,
-      req.value ?? 0n,
-      req.data ?? '0x',
-    ])
-
     // ── Get the account nonce from the EntryPoint ─────────────────────────
     const nonce = await (entryPoint.getNonce(accountAddress, 0n) as Promise<bigint>)
 
@@ -783,7 +821,7 @@ export class NativeAccountProvider implements CofferdamProvider {
       sender: accountAddress,
       nonce,
       initCode,
-      callData: executeData,
+      callData,
       accountGasLimits,
       preVerificationGas: pvgSetting === 'l1-fee' ? 0n : pvgSetting,
       gasFees,

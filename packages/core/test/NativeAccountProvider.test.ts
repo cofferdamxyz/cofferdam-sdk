@@ -199,6 +199,18 @@ describe('NativeAccountProvider (integration)', () => {
     expect(await chain.getBalance(accountAddress)).toBe(0n)
   }, 90_000)
 
+  it('sendBatch() runs several calls as one sponsored op (executeBatch)', async () => {
+    if (skip) return
+
+    const provider = mkProvider(`nap-batch-${Date.now()}`)
+    const chain = new JsonRpcProvider(RPC_URL)
+    const deployer = new EthWallet(DEPLOYER_PK, chain)
+    await (await deployer.sendTransaction({ to: dep.paymaster, value: 1_000_000_000_000_000_000n })).wait()
+
+    const receipt = await provider.sendBatch([{ to: deployer.address }, { to: deployer.address, data: '0x' }])
+    expect(receipt.status).toBe(1)
+  }, 90_000)
+
   it('signIn() reports verified=false without a registry, and policies that need claims fail closed', async () => {
     if (skip) return
 
