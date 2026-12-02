@@ -78,6 +78,8 @@ function stubChain(opts: {
       ORACLE.decodeFunctionData('getL1Fee', data)
       return coder.encode(['uint256'], [opts.l1Fee ?? 0n])
     }
+    // The provider reads the EntryPoint from the factory (workspace decision 0114).
+    if (to === ('0x' + '0f'.repeat(20)) && data === '0x94430fa5') return coder.encode(['address'], [EP])
     const fn = EP_IFACE.parseTransaction({ data })!
     if (fn.name === 'getNonce') return coder.encode(['uint256'], [5n])
     const pvg = fn.args[0][5] as bigint

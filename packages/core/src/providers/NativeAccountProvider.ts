@@ -11,8 +11,9 @@
 //   - PasskeyAuthority            — stateless High-tier P-256 module that verifies
 //                                   raw 64-byte `r || s` signatures. Used with
 //                                   `DeterministicPasskeySigner` (not WebAuthn).
-//   - EntryPoint v0.7             — preinstalled at
-//     0x0000000071727De22E5E9d8BAf0edAc6f37da032 on Base.
+//   - The generation's EntryPoint — v0.7 (0x0000000071727De22E5E9d8BAf0edAc6f37da032)
+//     or v0.9 (0x433709009B8330FDa32311DF1C2AFA402eD8D009), both preinstalled on
+//     Base; read from the factory unless configured (workspace decision 0114).
 //
 // What `signIn()` does:
 //   1. Get the user's P-256 passkey public key (via a pluggable `PasskeySigner`;
@@ -63,6 +64,7 @@
 //   same private key is reused across multiple wallet instances.
 
 import {
+  getAddress,
   getBytes,
   keccak256,
   toUtf8Bytes,
@@ -76,6 +78,7 @@ import {
 } from 'ethers'
 
 import { derivePseudonym, deriveScopeKey } from '../identity/pseudonym.js'
+import { accountReplaySafeHash, successionDigest, type AccountSuccession } from '../identity/succession.js'
 import {
   DeterministicPasskeySigner,
   encodePasskeyConfig,
@@ -121,8 +124,6 @@ export { SignInRejected } from './MockProvider.js'
 /** The one `NullifierRegistry` read `signIn()` makes. */
 const NULLIFIER_REGISTRY_ABI = ['function isAccountBound(address account) view returns (bool)'] as const
 
-/** Canonical ERC-4337 EntryPoint v0.7 address on Base. */
-const ENTRY_POINT_ADDRESS = '0x0000000071727De22E5E9d8BAf0edAc6f37da032'
 
 /**
  * Minimal factory ABI — only the surface this provider calls. Since decision
@@ -131,14 +132,15 @@ const ENTRY_POINT_ADDRESS = '0x0000000071727De22E5E9d8BAf0edAc6f37da032'
 const FACTORY_ABI = [
   `function getAddress(address initialModule, bytes initialConfig, ${PERMISSION_TUPLE} initialPermission, bytes32 salt) view returns (address)`,
   `function deployAccount(address initialModule, bytes initialConfig, ${PERMISSION_TUPLE} initialPermission, bytes32 salt) returns (address)`,
+  'function ENTRY_POINT() view returns (address)',
 ]
 
 /** Encoder for the factory's `deployAccount` (the `initCode` of a first op). */
 const FACTORY_IFACE = new Interface(FACTORY_ABI as unknown as string[])
 
 /**
- * Extra verification gas for an op that deploys its sender: EntryPoint v0.7
- * runs the factory inside `verificationGasLimit`. `deployAccount` measured
+ * Extra verification gas for an op that deploys its sender: the EntryPoint
+ * (v0.7 and v0.9) runs the factory inside `verificationGasLimit`. `deployAccount` measured
  * 3.60M on Base Sepolia for the decision 0016 account (2026-10-14; 1.36M
  * before the registries and the genesis permission). With the 1.5M call
  * limit the app uses this reaches the plane's 5M verification cap exactly.
@@ -282,9 +284,11 @@ export interface NativeAccountProviderConfig {
      *  Production: use CDP Paymaster via paymasterService capability instead. */
     paymaster?: string
     /**
-     * Override the canonical ERC-4337 EntryPoint address. Defaults to
-     * 0x0000000071727De22E5E9d8BAf0edAc6f37da032 (preinstalled on Base).
-     * Override only for testing on non-Base chains.
+     * The ERC-4337 EntryPoint of the factory's generation (workspace decision
+     * 0114: v0.7 for Base Sepolia's first generation, v0.9 from then on).
+     * Omitted, it is read once from the factory's `ENTRY_POINT()`, which every
+     * account of that factory pins; given, it must be the same (checked on the
+     * first op).
      */
     entryPoint?: string
     /**
@@ -387,7 +391,8 @@ interface ResolvedConfig {
     factory: string
     passkeyModule: string
     paymaster?: string | undefined
-    entryPoint: string
+    /** Null: read from the factory (`entryPointAddress()`). */
+    entryPoint: string | null
     nullifierRegistry: string | null
   }
   userId: string
@@ -454,6 +459,7 @@ export class NativeAccountProvider implements CofferdamProvider {
   private cachedPublicKey: P256PublicKey | null = null
   private cachedAddress: string | null = null
   private cachedSessionSignerAddress: string | null = null
+  private cachedEntryPoint: Promise<string> | null = null
 
   constructor(config: NativeAccountProviderConfig) {
     const genesis: GenesisAuthorityConfig = config.genesisAuthority ?? { kind: 'passkey' }
@@ -471,7 +477,7 @@ export class NativeAccountProvider implements CofferdamProvider {
         factory: config.contracts.factory,
         passkeyModule: config.contracts.passkeyModule,
         paymaster: config.contracts.paymaster,
-        entryPoint: config.contracts.entryPoint ?? ENTRY_POINT_ADDRESS,
+        entryPoint: config.contracts.entryPoint ?? null,
         nullifierRegistry: config.contracts.nullifierRegistry ?? null,
       },
       userId: config.userId ?? 'native-user-default',
@@ -717,7 +723,8 @@ export class NativeAccountProvider implements CofferdamProvider {
     opts: { gasLimit?: bigint; preVerificationGasAllowance?: bigint } = {},
   ): Promise<PrefundCheck> {
     const account = await this.getAccountAddress()
-    const entryPoint = new EthContract(this.config.contracts.entryPoint, ENTRY_POINT_ABI as unknown as string[], this.chainProvider)
+    const entryPointAddress = await this.entryPointAddress()
+    const entryPoint = new EthContract(entryPointAddress, ENTRY_POINT_ABI as unknown as string[], this.chainProvider)
     const [code, feeData, balance, deposit] = await Promise.all([
       this.chainProvider.getCode(account),
       this.chainProvider.getFeeData(),
@@ -800,12 +807,13 @@ export class NativeAccountProvider implements CofferdamProvider {
       throw new Error('[cofferdam-sdk] sendTransaction: usePaymaster requires contracts.paymaster.')
     }
 
-    const entryPoint = new EthContract(this.config.contracts.entryPoint, ENTRY_POINT_ABI as unknown as string[], this.chainProvider)
+    const entryPointAddress = await this.entryPointAddress()
+    const entryPoint = new EthContract(entryPointAddress, ENTRY_POINT_ABI as unknown as string[], this.chainProvider)
 
     // ── Get the account nonce from the EntryPoint ─────────────────────────
     const nonce = await (entryPoint.getNonce(accountAddress, 0n) as Promise<bigint>)
 
-    // ── Pack gas fields for ERC-4337 v0.7 ─────────────────────────────────
+    // ── Pack gas fields (the v0.7 layout, which v0.9 keeps) ───────────────
     const feeData = await this.chainProvider.getFeeData()
     const pvgSetting = this.config.preVerificationGas
     const gasPrice = pvgSetting === 'l1-fee' ? l1LaneGasPrice(feeData) : (feeData.gasPrice ?? 1_000_000_000n)
@@ -840,7 +848,7 @@ export class NativeAccountProvider implements CofferdamProvider {
       userOp.preVerificationGas = await estimateL1PreVerificationGas({
         runner: this.chainProvider,
         chainId: this.config.chainId,
-        entryPoint: this.config.contracts.entryPoint,
+        entryPoint: entryPointAddress,
         // A large stand-in value, so its word in the calldata is as non-zero as the real one.
         userOp: { ...userOp, preVerificationGas: (1n << 32n) - 1n, signature: standInSignature(authorityId) },
         maxFeePerGas: gasPrice,
@@ -866,7 +874,7 @@ export class NativeAccountProvider implements CofferdamProvider {
         ;({ txHash } = await relayUserOperation({
           relayerUrl: this.config.relayerUrl,
           userOp: finalUserOp,
-          entryPoint: this.config.contracts.entryPoint,
+          entryPoint: entryPointAddress,
           chainId: this.config.chainId,
           fetchImpl: this.config.fetchImpl,
         }))
@@ -877,7 +885,7 @@ export class NativeAccountProvider implements CofferdamProvider {
         if ((err instanceof UserOpRelayError && mayHaveBeenSent(err)) || err instanceof TypeError) {
           return findUserOperation({
             provider: this.chainProvider,
-            entryPoint: this.config.contracts.entryPoint,
+            entryPoint: entryPointAddress,
             userOpHash,
             txHash: err instanceof UserOpRelayError ? (err.txHash ?? '') : '',
             timeoutMs: this.config.receiptTimeoutMs,
@@ -887,7 +895,7 @@ export class NativeAccountProvider implements CofferdamProvider {
       }
       return confirmUserOperation({
         provider: this.chainProvider,
-        entryPoint: this.config.contracts.entryPoint,
+        entryPoint: entryPointAddress,
         userOpHash,
         txHash,
         timeoutMs: this.config.receiptTimeoutMs,
@@ -909,14 +917,14 @@ export class NativeAccountProvider implements CofferdamProvider {
     }
 
     const entryPointWithSigner = new EthContract(
-      this.config.contracts.entryPoint,
+      entryPointAddress,
       ENTRY_POINT_ABI as unknown as string[],
       bundler,
     )
     const tx = (await entryPointWithSigner.handleOps([finalUserOp], bundler.getAddress())) as ContractTransactionResponse
     return confirmUserOperation({
       provider: bundlerProvider,
-      entryPoint: this.config.contracts.entryPoint,
+      entryPoint: entryPointAddress,
       userOpHash,
       txHash: tx.hash,
       timeoutMs: this.config.receiptTimeoutMs,
@@ -1067,7 +1075,60 @@ export class NativeAccountProvider implements CofferdamProvider {
     )
   }
 
+  // ── Generations (decisions 0025 Layer A and 0114) ─────────────────────────
+
+  /**
+   * Sign the succession statement as this (previous-generation) account:
+   * `successor`, the same passkey's account under `successorFactory`,
+   * succeeds it. The configured authority (a High passkey; the genesis one,
+   * for the plane's same-passkey check) signs the statement's digest through
+   * the account's ERC-1271 wrapping (`replaySafeHash`). The passkey lane only.
+   */
+  async signSuccession(o: { successor: string; successorFactory: string; issuedAt?: number }): Promise<{
+    statement: AccountSuccession
+    signature: string
+  }> {
+    if (this.config.genesis.kind === 'session') {
+      throw new Error('[cofferdam-sdk] signSuccession: only a High passkey signs a succession (decision 0025)')
+    }
+    const previous = await this.getAccountAddress()
+    const statement: AccountSuccession = {
+      previous,
+      successor: getAddress(o.successor),
+      successorFactory: getAddress(o.successorFactory),
+      salt: this.salt(),
+      authorityId: BigInt(this.config.authorityId),
+      issuedAt: o.issuedAt ?? Math.floor(Date.now() / 1000),
+    }
+    const digest = accountReplaySafeHash(this.config.chainId, previous, successionDigest(this.config.chainId, statement))
+    const inner = await this.signer.sign(getBytes(digest))
+    return { statement, signature: solidityPacked(['uint256', 'bytes'], [statement.authorityId, inner]) }
+  }
+
   // ── Internals ──────────────────────────────────────────────────────────────
+
+  /**
+   * The EntryPoint of the factory's generation: `contracts.entryPoint` when
+   * given, which must equal the factory's, else the factory's `ENTRY_POINT()`
+   * (decision 0114). Read once; a failed read is retried on the next call.
+   */
+  async entryPointAddress(): Promise<string> {
+    if (!this.cachedEntryPoint) {
+      const factory = new EthContract(this.config.contracts.factory, FACTORY_ABI as unknown as string[], this.chainProvider)
+      const configured = this.config.contracts.entryPoint
+      this.cachedEntryPoint = (factory.getFunction('ENTRY_POINT')() as Promise<string>).then((pinned) => {
+        const address = getAddress(pinned)
+        if (configured && getAddress(configured) !== address) {
+          throw new Error(`[cofferdam-sdk] contracts.entryPoint ${configured} is not the factory's EntryPoint ${address}`)
+        }
+        return address
+      })
+      this.cachedEntryPoint.catch(() => {
+        this.cachedEntryPoint = null
+      })
+    }
+    return this.cachedEntryPoint
+  }
 
   private salt(): string {
     return keccak256(toUtf8Bytes(`cofferdam-native-account|${this.config.userId}`))

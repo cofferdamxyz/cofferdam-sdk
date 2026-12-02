@@ -397,3 +397,29 @@ export type {
   UpgradeReason,
   VerifiedClaims,
 } from './types.js'
+
+export {
+  ACCOUNT_GENERATIONS,
+  ENTRY_POINT_V07,
+  ENTRY_POINT_V09,
+  previousGenerations,
+  generationByFactory,
+  generationContracts,
+  hasBalances,
+  buildGenerationMove,
+  readGenerationBalances,
+  type AccountGeneration,
+  type GenerationDerivation,
+  type GenerationBalances,
+} from './generations/index.js'
+export {
+  SUCCESSION_DOMAIN_NAME,
+  SUCCESSION_DOMAIN_VERSION,
+  SUCCESSION_PRIMARY_TYPE,
+  SUCCESSION_TYPES,
+  successionDigest,
+  accountReplaySafeHash,
+  serializeSuccession,
+  type AccountSuccession,
+  type AccountSuccessionJson,
+} from './identity/succession.js'

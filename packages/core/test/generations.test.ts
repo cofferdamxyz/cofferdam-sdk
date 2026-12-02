@@ -1,0 +1,205 @@
+// Account generations, the Layer A move and the succession statement (workspace decisions 0025 and 0114).
+import { describe, expect, it } from 'vitest'
+import { AbiCoder, Interface, concat, getAddress, getBytes, keccak256, solidityPacked, toUtf8Bytes } from 'ethers'
+
+import {
+  ACCOUNT_GENERATIONS,
+  ENTRY_POINT_V07,
+  ENTRY_POINT_V09,
+  NativeAccountProvider,
+  accountReplaySafeHash,
+  buildGenerationMove,
+  generationByFactory,
+  generationContracts,
+  hasBalances,
+  previousGenerations,
+  readGenerationBalances,
+  serializeSuccession,
+  successionDigest,
+  type AccountGeneration,
+  type PasskeySigner,
+} from '../src/index.js'
+
+const coder = AbiCoder.defaultAbiCoder()
+const SEPOLIA_V07_FACTORY = '0xbfe7c71A3D423316bc8B7C40858eC6B9736847E2'
+const NEW_FACTORY = '0x00000000000000000000000000000000000fac70'
+const MOCK_USDC = '0x8c05Df95F91De2D70e0436B774fc9D1f86FF1f51'
+const PBRL = '0x9762f60740142cF11C0F32C6e24cd3e86016C0f2'
+const TO = '0x00000000000000000000000000000000000000B0'
+
+describe('the generation table', () => {
+  it("lists Base Sepolia's v0.7 generation, which a client on another factory finds as previous", () => {
+    const v07 = generationByFactory(84532, SEPOLIA_V07_FACTORY.toLowerCase())
+    expect(v07?.entryPoint).toBe(ENTRY_POINT_V07)
+    expect(previousGenerations(84532, NEW_FACTORY).map((g) => g.id)).toEqual(['base-sepolia-1'])
+    // The current factory is never its own previous generation; another chain has none.
+    expect(previousGenerations(84532, SEPOLIA_V07_FACTORY)).toEqual([])
+    expect(previousGenerations(8453, NEW_FACTORY)).toEqual([])
+    expect(generationContracts(v07!)).toEqual({
+      factory: v07!.factory,
+      passkeyModule: v07!.passkeyModule,
+      paymaster: v07!.paymaster,
+      entryPoint: ENTRY_POINT_V07,
+      nullifierRegistry: v07!.nullifierRegistry,
+    })
+  })
+
+  it('orders previous generations newest first', () => {
+    const base = ACCOUNT_GENERATIONS[0]!
+    const table: AccountGeneration[] = [
+      base,
+      { ...base, id: 'b', factory: '0x0000000000000000000000000000000000000002', since: '2026-12-01', entryPoint: ENTRY_POINT_V09 },
+      { ...base, id: 'c', factory: NEW_FACTORY, since: '2026-12-03', entryPoint: ENTRY_POINT_V09 },
+    ]
+    expect(previousGenerations(84532, NEW_FACTORY, table).map((g) => g.id)).toEqual(['b', 'base-sepolia-1'])
+  })
+})
+
+describe('the move (decision 0025 Layer A)', () => {
+  const ERC20 = new Interface(['function transfer(address to, uint256 amount)'])
+  const EP = new Interface(['function withdrawTo(address withdrawAddress, uint256 withdrawAmount)'])
+
+  it('transfers each token, withdraws the EntryPoint deposit, then sends the ETH, all to the successor', () => {
+    const calls = buildGenerationMove(
+      TO,
+      { tokens: [{ token: MOCK_USDC, amount: 680_000_000n }, { token: PBRL, amount: 0n }], eth: 7n, deposit: 3n },
+      ENTRY_POINT_V07,
+    )
+    expect(calls).toEqual([
+      { to: MOCK_USDC, data: ERC20.encodeFunctionData('transfer', [TO, 680_000_000n]) },
+      { to: ENTRY_POINT_V07, data: EP.encodeFunctionData('withdrawTo', [TO, 3n]) },
+      { to: TO, value: 7n, data: '0x' },
+    ])
+  })
+
+  it('refuses a move with nothing in it, a negative balance or a bad recipient', () => {
+    const empty = { tokens: [{ token: MOCK_USDC, amount: 0n }], eth: 0n, deposit: 0n }
+    expect(hasBalances(empty)).toBe(false)
+    expect(hasBalances({ ...empty, deposit: 1n })).toBe(true)
+    expect(() => buildGenerationMove(TO, empty, ENTRY_POINT_V07)).toThrow(/nothing to move/)
+    expect(() => buildGenerationMove(TO, { ...empty, tokens: [{ token: MOCK_USDC, amount: -1n }] }, ENTRY_POINT_V07)).toThrow(/negative/)
+    expect(() => buildGenerationMove('0x1234', { ...empty, eth: 1n }, ENTRY_POINT_V07)).toThrow()
+  })
+
+  it('reads the tokens, the ETH and the EntryPoint deposit', async () => {
+    const BAL = new Interface(['function balanceOf(address) view returns (uint256)'])
+    const held: Record<string, bigint> = { [MOCK_USDC.toLowerCase()]: 5n, [PBRL.toLowerCase()]: 6n, [ENTRY_POINT_V07.toLowerCase()]: 2n }
+    const runner = {
+      provider: null,
+      getBalance: async () => 9n,
+      call: async (tx: { to: string; data: string }) => {
+        expect(BAL.decodeFunctionData('balanceOf', tx.data)[0]).toBe(TO)
+        return coder.encode(['uint256'], [held[tx.to.toLowerCase()]!])
+      },
+    }
+    const b = await readGenerationBalances(runner as never, TO, [MOCK_USDC, PBRL], ENTRY_POINT_V07)
+    expect(b).toEqual({ eth: 9n, deposit: 2n, tokens: [{ token: MOCK_USDC, amount: 5n }, { token: PBRL, amount: 6n }] })
+  })
+})
+
+describe('the succession statement', () => {
+  const previous = '0x00000000000000000000000000000000000000A0'
+  const statement = {
+    previous,
+    successor: TO,
+    successorFactory: getAddress(NEW_FACTORY),
+    salt: keccak256(toUtf8Bytes('cofferdam-native-account|cofferdam-1')),
+    authorityId: 0n,
+    issuedAt: 1_796_000_000,
+  }
+
+  /** EIP-712, written out with keccak and abi.encode, independent of ethers' encoder. */
+  function manual(chainId: number) {
+    const domainType = keccak256(toUtf8Bytes('EIP712Domain(string name,string version,uint256 chainId)'))
+    const ds = keccak256(coder.encode(['bytes32', 'bytes32', 'bytes32', 'uint256'], [
+      domainType, keccak256(toUtf8Bytes('Cofferdam Succession')), keccak256(toUtf8Bytes('1')), chainId,
+    ]))
+    const typeHash = keccak256(toUtf8Bytes(
+      'AccountSuccession(address previous,address successor,address successorFactory,bytes32 salt,uint256 authorityId,uint48 issuedAt)',
+    ))
+    const sh = keccak256(coder.encode(['bytes32', 'address', 'address', 'address', 'bytes32', 'uint256', 'uint48'], [
+      typeHash, statement.previous, statement.successor, statement.successorFactory, statement.salt, statement.authorityId, statement.issuedAt,
+    ]))
+    return keccak256(concat(['0x1901', ds, sh]))
+  }
+
+  /** `CofferdamAccount4337.replaySafeHash`, written out (OpenZeppelin EIP712, "Cofferdam Account", "1"). */
+  function replaySafe(chainId: number, account: string, digest: string) {
+    const domainType = keccak256(toUtf8Bytes('EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)'))
+    const ds = keccak256(coder.encode(['bytes32', 'bytes32', 'bytes32', 'uint256', 'address'], [
+      domainType, keccak256(toUtf8Bytes('Cofferdam Account')), keccak256(toUtf8Bytes('1')), chainId, account,
+    ]))
+    const sh = keccak256(coder.encode(['bytes32', 'bytes32'], [keccak256(toUtf8Bytes('CofferdamAccountMessage(bytes32 hash)')), digest]))
+    return keccak256(concat(['0x1901', ds, sh]))
+  }
+
+  it('hashes as EIP-712 under the succession domain, and wraps as the account does for ERC-1271', () => {
+    const d = successionDigest(84532, statement)
+    expect(d).toBe(manual(84532))
+    expect(successionDigest(8453, statement)).not.toBe(d)
+    expect(accountReplaySafeHash(84532, previous, d)).toBe(replaySafe(84532, previous, d))
+    expect(() => successionDigest(84532, { ...statement, salt: '0x12' })).toThrow(/salt/)
+    expect(() => successionDigest(84532, { ...statement, issuedAt: -1 })).toThrow(/issuedAt/)
+    expect(serializeSuccession(statement).authorityId).toBe('0')
+  })
+
+  it("is signed by the previous account's passkey over the replay-safe hash, prefixed with the authority id", async () => {
+    const signed: string[] = []
+    const signer: PasskeySigner = {
+      publicKey: async () => ({ x: 1n, y: 2n }) as never,
+      sign: async (digest: Uint8Array) => {
+        signed.push(Buffer.from(digest).toString('hex'))
+        return '0xabcd'
+      },
+    }
+    const provider = new NativeAccountProvider({
+      scope: 'test',
+      rpcUrl: 'http://127.0.0.1:1',
+      chainId: 84532,
+      contracts: { factory: SEPOLIA_V07_FACTORY, passkeyModule: ACCOUNT_GENERATIONS[0]!.passkeyModule },
+      userId: 'cofferdam-1',
+      signer,
+      accountAddress: previous,
+    })
+    const { statement: s, signature } = await provider.signSuccession({ successor: TO, successorFactory: NEW_FACTORY, issuedAt: statement.issuedAt })
+    expect(s).toEqual(statement)
+    expect('0x' + signed[0]).toBe(replaySafe(84532, previous, manual(84532)))
+    expect(signature).toBe(solidityPacked(['uint256', 'bytes'], [0n, '0xabcd']))
+    expect(getBytes(signature).length).toBe(34)
+  })
+})
+
+describe("the provider's EntryPoint", () => {
+  const FACTORY = new Interface(['function ENTRY_POINT() view returns (address)'])
+
+  function provider(entryPoint?: string, pinned = ENTRY_POINT_V09) {
+    const p = new NativeAccountProvider({
+      scope: 'test',
+      rpcUrl: 'http://127.0.0.1:1',
+      chainId: 84532,
+      contracts: { factory: NEW_FACTORY, passkeyModule: ACCOUNT_GENERATIONS[0]!.passkeyModule, ...(entryPoint ? { entryPoint } : {}) },
+    })
+    let calls = 0
+    ;(p as unknown as { chainProvider: unknown }).chainProvider = {
+      provider: null,
+      call: async (tx: { to: string; data: string }) => {
+        calls++
+        expect(tx.data).toBe(FACTORY.getFunction('ENTRY_POINT')!.selector)
+        return coder.encode(['address'], [pinned])
+      },
+    }
+    return { p, calls: () => calls }
+  }
+
+  it("is the factory's, read once, with no v0.7 default (decision 0114)", async () => {
+    const { p, calls } = provider()
+    expect(await p.entryPointAddress()).toBe(ENTRY_POINT_V09)
+    expect(await p.entryPointAddress()).toBe(ENTRY_POINT_V09)
+    expect(calls()).toBe(1)
+  })
+
+  it('refuses a configured EntryPoint that is not the factory’s', async () => {
+    await expect(provider(ENTRY_POINT_V07).p.entryPointAddress()).rejects.toThrow(/not the factory's EntryPoint/)
+    expect(await provider(ENTRY_POINT_V09.toLowerCase()).p.entryPointAddress()).toBe(ENTRY_POINT_V09)
+  })
+})

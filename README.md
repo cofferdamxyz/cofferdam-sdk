@@ -68,7 +68,25 @@ await provider.sendTransaction({ to, data })       // execute(to, value, data), 
 await provider.sendBatch([{ to, data }, { to: other, data: more }]) // executeBatch: one op, all or none
 ```
 
-`sendBatch(calls, opts?)` sends several calls as one operation through the account's `executeBatch` (`encodeExecuteBatch` builds the calldata; an empty batch throws), with the same signing, relay and receipt rules as `sendTransaction`. `sendTransaction` resolves only when the operation itself succeeded. EntryPoint v0.7 catches a revert inside the account's call, so a mined transaction is not enough: the SDK reads the operation's `UserOperationEvent.success` and throws `UserOperationFailedError` (`reason` `reverted` with the raw `revertData`, `not_executed`, or `unknown` when no receipt comes in time) whatever the relay answered. A relay refusal is a `UserOpRelayError`: `identity_check_failed` (the identity registry refused, on the mainnet test lane) and `execution_reverted` (the call would revert) send nothing and name the error; `user_op_reverted` is mined and reverted, with `txHash`; `preflight_unavailable`, `fee_too_low`, `pre_verification_gas_too_low` and the rest are listed on the class. The provider sends its `chainId` with each operation so the plane picks the lane. `preVerificationGas` is `0n` unless configured: `preVerificationGas: 'l1-fee'` estimates it from Base's GasPriceOracle so an unsponsored operation repays the bundle's L1 data fee, and prices the operation at ethers' `maxFeePerGas` (twice the base fee plus the tip) when `eth_gasPrice` is lower.
+`sendBatch(calls, opts?)` sends several calls as one operation through the account's `executeBatch` (`encodeExecuteBatch` builds the calldata; an empty batch throws), with the same signing, relay and receipt rules as `sendTransaction`. `sendTransaction` resolves only when the operation itself succeeded. The EntryPoint (v0.7 and v0.9 alike) catches a revert inside the account's call, so a mined transaction is not enough: the SDK reads the operation's `UserOperationEvent.success` and throws `UserOperationFailedError` (`reason` `reverted` with the raw `revertData`, `not_executed`, or `unknown` when no receipt comes in time) whatever the relay answered. A relay refusal is a `UserOpRelayError`: `identity_check_failed` (the identity registry refused, on the mainnet test lane) and `execution_reverted` (the call would revert) send nothing and name the error; `user_op_reverted` is mined and reverted, with `txHash`; `preflight_unavailable`, `fee_too_low`, `pre_verification_gas_too_low` and the rest are listed on the class. The provider sends its `chainId` with each operation so the plane picks the lane. `preVerificationGas` is `0n` unless configured: `preVerificationGas: 'l1-fee'` estimates it from Base's GasPriceOracle so an unsponsored operation repays the bundle's L1 data fee, and prices the operation at ethers' `maxFeePerGas` (twice the base fee plus the tip) when `eth_gasPrice` is lower.
+
+The EntryPoint is the one the factory pins: the provider reads `ENTRY_POINT()` from the factory once, and a configured `contracts.entryPoint` must equal it. Base Sepolia's first account generation pins v0.7 (`ENTRY_POINT_V07`); generations from Cofferdam decision 0114 on pin v0.9 (`ENTRY_POINT_V09`), whose operation hash is EIP-712. The SDK asks the EntryPoint for the hash (`getUserOpHash`), so signing is the same for both.
+
+### Account generations
+
+Accounts are immutable, so a new factory or EntryPoint is a new generation: the same passkey derives a new, empty address, and its balances stay in the previous generation's account, which the same passkey still controls. `ACCOUNT_GENERATIONS` lists every generation a client may find balances in, and `previousGenerations(chainId, currentFactory)` returns the ones other than the current, newest first. To move them (Cofferdam decision 0025, Layer A):
+
+```ts
+for (const g of previousGenerations(chainId, currentFactory)) {
+  const old = new NativeAccountProvider({ ...config, contracts: generationContracts(g), accountAddress: undefined })
+  const balances = await readGenerationBalances(rpc, await old.getAccountAddress(), [usdc, brs], g.entryPoint)
+  if (!hasBalances(balances)) continue
+  await old.sendBatch(buildGenerationMove(newAddress, balances, g.entryPoint)) // one passkey prompt, sponsored by g's paymaster
+  const { statement, signature } = await old.signSuccession({ successor: newAddress, successorFactory: currentFactory })
+}
+```
+
+`buildGenerationMove` transfers each token, withdraws the account's EntryPoint deposit, then sends the ETH, all to the new address. `signSuccession` signs the succession statement (`AccountSuccession`, EIP-712 under the "Cofferdam Succession" domain) through the old account's ERC-1271 wrapping, so a service that keys records on the account can move them to the successor after checking it carries the same genesis passkey.
 
 Device management on the same provider: `listAuthorities()` (each record carries its tier, including `partner`, and a High's `probationEndsAt` in unix seconds, or `null`), `addBackupPasskey(publicKey)` (up to 3 passkeys), `revokeAuthority(id)` (the last passkey cannot be revoked), `resolveOwnAuthorityId()`. `createDeviceHandoff` and `decodeAndVerifyDeviceHandoff` encode and check the `cdh1:` QR a new device shows to an existing one. Passing `handoverKey` (the new device's X25519 public key, 0x-hex, which needs the invitation `challenge`) makes a version 2 handoff: its digest has its own domain and commits to both, so the existing device can seal the account's root keys to that key once the passkey is added (workspace decision 0081). Version 1 tokens still decode and verify; an SDK older than version 2 refuses a version 2 token.
 
@@ -256,7 +274,7 @@ Profiles: `verified-br`, `verified-us`, `unverified`, `ofac-flagged`, `stale-pro
 | `csa1:` version 2's `actions[]`, signed by a partner app's key | 📋 Planned |
 | Handle keys and codecs of decision 0086: grammar, `handleId`, epoch keys, ERC-5564 scheme 1, EIP-712 types of the anchor and registry, handshake halves, rename notice, contact record | ✅ Built (no client yet; open questions assumed in code) |
 | Handle resolution (pay a user by handle, verified against an on-chain anchor) | 📋 Planned |
-| Account generations: enumerate a user's earlier account addresses and move their balances | 📋 Planned |
+| Account generations: enumerate a user's earlier account addresses, move their balances, sign the succession statement | ✅ Built (decision 0114; the table lists Base Sepolia's v0.7 generation) |
 | Account recovery client | 📋 Planned |
 | `appPseudonym` stable across account generations | 📋 Planned; today it is derived from the account address |
 | npm publication | 📋 Planned |
