@@ -157,12 +157,14 @@ export function hasBalances(b: GenerationBalances): boolean {
 
 /**
  * Call gas for a move whose batch also deploys the new account (`deploy` in
- * `buildGenerationMove`): the factory's `deployAccount` measured 3.60M on Base
- * Sepolia (`DEPLOY_VERIFICATION_GAS` in `NativeAccountProvider`), plus the
- * transfers. Under the plane's 5M call cap, which the SDK's verification limit
- * (equal to the call limit for a deployed sender) also meets.
+ * `buildGenerationMove`): the v0.9 factory's `deployAccount` estimated
+ * 4,465,906 gas on Base Sepolia on 2026-12-03 (about 4.44M of it execution,
+ * nearly all the 20,687-byte code's deposit), and the batch reaches it two calls
+ * deep, each passing on 63/64 of what is left, before the transfers. At the
+ * plane's 5M call cap, which the SDK's verification limit (equal to the call
+ * limit for a deployed sender) also meets.
  */
-export const MOVE_WITH_DEPLOY_GAS = 4_500_000n
+export const MOVE_WITH_DEPLOY_GAS = 4_900_000n
 
 /**
  * The calls of the one sponsored `executeBatch` that moves every balance of a
