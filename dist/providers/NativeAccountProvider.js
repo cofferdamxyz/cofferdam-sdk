@@ -1,0 +1,928 @@
+// NativeAccountProvider — ERC-4337 Account Abstraction provider for Base.
+//
+// The production-shaped sibling of `LocalChainProvider`. Where LocalChainProvider
+// returns a plain EOA, this provider bridges the SDK to the ERC-4337 contract
+// stack (base-contracts/contracts/account):
+//
+//   - CofferdamAccountFactory4337 — CREATE2 factory for CofferdamAccount4337.
+//   - CofferdamAccount4337        — the ERC-4337 `IAccount` wallet, governed by a
+//                                   High-tier P-256 passkey authority.
+//   - CofferdamPaymaster          — dev/test gas sponsor (production: CDP Paymaster).
+//   - PasskeyAuthority            — stateless High-tier P-256 module that verifies
+//                                   raw 64-byte `r || s` signatures. Used with
+//                                   `DeterministicPasskeySigner` (not WebAuthn).
+//   - The generation's EntryPoint — v0.7 (0x0000000071727De22E5E9d8BAf0edAc6f37da032)
+//     or v0.9 (0x433709009B8330FDa32311DF1C2AFA402eD8D009), both preinstalled on
+//     Base; read from the factory unless configured (workspace decision 0114).
+//
+// What `signIn()` does:
+//   1. Get the user's P-256 passkey public key (via a pluggable `PasskeySigner`;
+//      default is a deterministic software key for PoC).
+//   2. Build the account's bootstrap `config = abi.encode(qx, qy)` and a stable
+//      CREATE2 `salt` from the user id.
+//   3. Derive the COUNTERFACTUAL account address by calling the factory's
+//      `getAddress` view, so the wallet has an address before it is deployed.
+//   4. Deploy the account with its first sponsored UserOp: the op carries
+//      `initCode` and the plane's relayer submits it (`relayerUrl`). The PoC
+//      `deployerPrivateKey` path (direct factory call + self-bundling) stays for
+//      local chains and tests.
+//   5. Read `NullifierRegistry.isAccountBound(account)` for the `verified`
+//      flag when `contracts.nullifierRegistry` is configured. The client never
+//      asserts a Self claim it did not read: `verifiedClaims` is always null
+//      here (nationality, age and OFAC are not on-chain; the plane does not
+//      issue them yet).
+//
+// `sendTransaction()` builds an ERC-4337 PackedUserOperation, signs the
+// userOpHash with the passkey, and submits via `EntryPoint.handleOps()`. It
+// resolves only when the op's own `UserOperationEvent.success` is true
+// (decision 0080 (3)): a mined `handleOps` whose op reverted throws
+// `UserOperationFailedError`, and so does a receipt that cannot be read.
+//
+// Signature format: `solidityPacked(uint256 authorityId, bytes innerSignature)`
+// where `innerSignature` is the raw 64-byte P-256 `r || s` from the passkey
+// signer. The account's `_authenticate` dispatches to `PasskeyAuthority`
+// which verifies the raw P-256 signature against the stored public key.
+//
+// Gas sponsorship:
+//   - Production: CDP Paymaster (ERC-7677 hosted service, not deployable locally).
+//     The `paymasterAndData` field is populated server-side via `pm_getPaymasterData`.
+//   - Local dev (simple calls): `CofferdamPaymaster` stub — `paymasterAndData` is
+//     `solidityPacked(address, uint128 verificationGasLimit, uint128 postOpGasLimit)`.
+//   - Local dev (authority management): pre-fund the account with ETH and set
+//     `usePaymaster: false`. The account pays gas via its own EntryPoint deposit.
+//
+// Authority management (addBackupPasskey / revokeAuthority):
+//   These are self-calls: the UserOp's `callData` encodes
+//   `account.execute(accountAddress, 0, addAuthorityCalldata)`.
+//   The contract's `addAuthority`/`revokeAuthority` accept `msg.sender` being
+//   either the EntryPoint or the account itself (self-call via `execute`).
+//
+// Nonce handling:
+//   `ensureDeployed()` and `sendTransaction()` each create a fresh
+//   `JsonRpcProvider` + `EthWallet` for the deployer/bundler. This avoids
+//   ethers v6's per-provider nonce cache returning stale values when the
+//   same private key is reused across multiple wallet instances.
+import { getAddress, getBytes, keccak256, toUtf8Bytes, solidityPacked, Contract as EthContract, JsonRpcProvider, Wallet as EthWallet, Interface, } from 'ethers';
+import { derivePseudonym, deriveScopeKey } from '../identity/pseudonym.js';
+import { accountReplaySafeHash, successionDigest } from '../identity/succession.js';
+import { DeterministicPasskeySigner, encodePasskeyConfig, } from '../identity/passkey.js';
+import { encodeSessionConfig, signSessionInner, } from '../identity/sessionKey.js';
+import { bytesToBase64url } from '../identity/webauthn.js';
+import { CSA_AUDIENCE_PLANE, SESSION_TIER_MAX_LIFETIME_MS, signSessionAttestation, signSessionAttestationV2, } from '../identity/sessionAttestation.js';
+import { jwkThumbprint } from '../identity/deviceKey.js';
+import { SignInRejected } from './MockProvider.js';
+import { NO_PERMISSION, PERMISSION_TUPLE } from './permission.js';
+import { buildInitCode, mayHaveBeenSent, relayUserOperation, UserOpRelayError } from './userOpRelay.js';
+import { confirmUserOperation, findUserOperation } from './userOpOutcome.js';
+import { estimateL1PreVerificationGas, standInSignature } from './preVerificationGas.js';
+export { SignInRejected } from './MockProvider.js';
+/** The one `NullifierRegistry` read `signIn()` makes. */
+const NULLIFIER_REGISTRY_ABI = ['function isAccountBound(address account) view returns (bool)'];
+/**
+ * Minimal factory ABI — only the surface this provider calls. Since decision
+ * 0016 the genesis authority carries a `Permission` (empty for a passkey).
+ */
+const FACTORY_ABI = [
+    `function getAddress(address initialModule, bytes initialConfig, ${PERMISSION_TUPLE} initialPermission, bytes32 salt) view returns (address)`,
+    `function deployAccount(address initialModule, bytes initialConfig, ${PERMISSION_TUPLE} initialPermission, bytes32 salt) returns (address)`,
+    'function ENTRY_POINT() view returns (address)',
+];
+/** Encoder for the factory's `deployAccount` (the `initCode` of a first op). */
+const FACTORY_IFACE = new Interface(FACTORY_ABI);
+/**
+ * Extra verification gas for an op that deploys its sender: the EntryPoint
+ * (v0.7 and v0.9) runs the factory inside `verificationGasLimit`. `deployAccount` measured
+ * 3.60M on Base Sepolia for the decision 0016 account (2026-10-14; 1.36M
+ * before the registries and the genesis permission). With the 1.5M call
+ * limit the app uses this reaches the plane's 5M verification cap exactly.
+ * The account's code has grown since: a fresh v0.9 account's first op needed
+ * 4.52M of verification in all (its deploy, about 4.47M, and the passkey's
+ * check) on Base Sepolia on 2026-12-03, found by `eth_call` of `handleOps`,
+ * so the 5M the app sends leaves about 0.48M. Measure again before the
+ * account's code grows further.
+ */
+const DEPLOY_VERIFICATION_GAS = 3500000n;
+/** Minimal account ABI for on-chain authority reads + management self-calls. */
+const ACCOUNT_ABI = [
+    'function passkeyCount() view returns (uint256)',
+    'function upgradeLocked() view returns (bool)',
+    'function authorityCount() view returns (uint256)',
+    'function getAuthority(uint256 authorityId) view returns (address module, uint8 tier, bool active, bytes config)',
+    'function probationEndsAt(uint256 authorityId) view returns (uint48)',
+    `function addAuthority(address newModule, bytes newConfig, ${PERMISSION_TUPLE} permission) returns (uint256 authorityId)`,
+    'function revokeAuthority(uint256 targetId)',
+    'function execute(address target, uint256 value, bytes data) external',
+    'function executeBatch(address[] targets, uint256[] values, bytes[] data) external',
+];
+/** Encoder for the account execute calldata (addAuthority / revokeAuthority / execute / executeBatch). */
+const ACCOUNT_IFACE = new Interface(ACCOUNT_ABI);
+/** Minimal EntryPoint ABI — only the surface this provider calls. */
+const ENTRY_POINT_ABI = [
+    'function handleOps((address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature)[] ops, address payable beneficiary)',
+    'function getUserOpHash((address sender, uint256 nonce, bytes initCode, bytes callData, bytes32 accountGasLimits, uint256 preVerificationGas, bytes32 gasFees, bytes paymasterAndData, bytes signature) userOp) view returns (bytes32)',
+    'function getNonce(address sender, uint192 key) view returns (uint256 nonce)',
+    'function balanceOf(address account) view returns (uint256)',
+    'function depositTo(address account) payable',
+];
+/**
+ * Client-side mirror of the on-chain `MAX_PASSKEYS` cap (AuthorityManagerBase).
+ * The contract is the real enforcer; this lets the UI fail fast without gas.
+ */
+export const MAX_PASSKEYS = 3;
+/** Map the on-chain `Tier` enum (None/LowUntrusted/LowManaged/High/Partner) to the SDK tier. */
+const TIER_BY_ENUM = {
+    0: null, // Tier.None — a never-populated slot.
+    1: 'low_untrusted',
+    2: 'low_managed',
+    3: 'high',
+    4: 'partner',
+};
+function kindForRecord(tier, isPasskey) {
+    if (tier === 'partner')
+        return 'partner_passkey';
+    if (isPasskey || tier === 'high')
+        return 'passkey';
+    if (tier === 'low_managed')
+        return 'polis_sso';
+    return 'password'; // best-effort label for an untrusted low-tier authority
+}
+/**
+ * Thrown client-side before submitting a 4th passkey, mirroring the contract's
+ * `PasskeyCapReached` revert so the UI can fail fast without spending gas.
+ */
+export class PasskeyCapReachedError extends Error {
+    constructor(message = `[cofferdam-sdk] cannot add another passkey: the account is at the ${MAX_PASSKEYS}-passkey cap (revoke one first).`) {
+        super(message);
+        this.name = 'PasskeyCapReachedError';
+    }
+}
+/**
+ * The account's `executeBatch(targets, values, data)` calldata for `calls`, in order. The account runs them in one
+ * transaction and reverts all of them when any reverts (`CofferdamAccount4337.executeBatch`).
+ */
+export function encodeExecuteBatch(calls) {
+    if (calls.length === 0)
+        throw new RangeError('[cofferdam-sdk] executeBatch: a batch holds at least one call');
+    return ACCOUNT_IFACE.encodeFunctionData('executeBatch', [
+        calls.map((c) => c.to),
+        calls.map((c) => c.value ?? 0n),
+        calls.map((c) => c.data ?? '0x'),
+    ]);
+}
+export class NativeAccountProvider {
+    mode;
+    config;
+    chainProvider;
+    signer;
+    cachedPublicKey = null;
+    cachedAddress = null;
+    cachedSessionSignerAddress = null;
+    cachedEntryPoint = null;
+    pinnedAddress;
+    constructor(config) {
+        const genesis = config.genesisAuthority ?? { kind: 'passkey' };
+        if (genesis.kind === 'session' && !genesis.module) {
+            throw new Error('[cofferdam-sdk] NativeAccountProvider: genesisAuthority.kind="session" requires a SessionKeyAuthority `module` address.');
+        }
+        this.config = {
+            scope: config.scope,
+            scopeSalt: config.scopeSalt ?? `native-salt:${config.scope}`,
+            rpcUrl: config.rpcUrl,
+            chainId: config.chainId,
+            contracts: {
+                factory: config.contracts.factory,
+                passkeyModule: config.contracts.passkeyModule,
+                paymaster: config.contracts.paymaster,
+                entryPoint: config.contracts.entryPoint ?? null,
+                nullifierRegistry: config.contracts.nullifierRegistry ?? null,
+            },
+            userId: config.userId ?? 'native-user-default',
+            deployerPrivateKey: config.deployerPrivateKey ?? null,
+            relayerUrl: config.relayerUrl ? config.relayerUrl.replace(/\/+$/, '') : null,
+            fetchImpl: config.fetch,
+            usePaymaster: config.usePaymaster ?? Boolean(config.contracts.paymaster),
+            authorityId: config.authorityId ?? 0,
+            autoDeploy: config.autoDeploy ?? false,
+            defaultGasLimit: config.defaultGasLimit ?? 20000000n,
+            preVerificationGas: config.preVerificationGas ?? 0n,
+            receiptTimeoutMs: config.receiptTimeoutMs,
+            latencyMs: config.latencyMs ?? 0,
+            genesis,
+            genesisPermission: config.genesisPermission ?? NO_PERMISSION,
+        };
+        // chainId 31337 = local base-anvil; 84532 = Base Sepolia; 8453 = Base mainnet.
+        this.mode = this.config.chainId === 84532 || this.config.chainId === 8453 ? 'testnet' : 'local';
+        this.chainProvider = new JsonRpcProvider(this.config.rpcUrl);
+        this.signer = config.signer ?? new DeterministicPasskeySigner(this.config.userId);
+        // A backup device is handed the canonical address; it cannot derive it (its
+        // key differs from the bootstrap key). Pin it so all reads/txs target it.
+        if (config.accountAddress)
+            this.cachedAddress = config.accountAddress;
+        this.pinnedAddress = Boolean(config.accountAddress);
+    }
+    // ── CofferdamProvider ───────────────────────────────────────────────────────
+    async signIn(policy) {
+        await sleep(this.config.latencyMs);
+        const accountAddress = await this.getAccountAddress();
+        // A registry fact, never a configuration default: false without a registry
+        // address or when the read fails, so the client never over-claims.
+        const verified = await this.isAccountBound(accountAddress);
+        this.enforcePolicy(policy, verified);
+        let deployed = await this.isDeployed();
+        if (!deployed && this.config.autoDeploy) {
+            await this.ensureDeployed();
+            deployed = true;
+        }
+        const appPseudonym = await derivePseudonym(this.config.scopeSalt, accountAddress);
+        const scopeKey = await deriveScopeKey(`native-user:${this.config.userId}`, this.config.scope);
+        const issuedAt = Date.now();
+        // Passkey-signed envelope binding the security-relevant response fields, so
+        // a consumer can cryptographically verify the session origin (the holder of
+        // the account's passkey authorised it). Prompts the authenticator (biometric
+        // in production). Verify with `decodeAndVerifySessionAttestation`.
+        const fields = {
+            scope: this.config.scope,
+            appPseudonym,
+            accountAddress,
+            chainId: this.config.chainId,
+            verified,
+            issuedAt,
+        };
+        // The attestation binds the security-relevant response fields to the genesis
+        // authority: a P-256 passkey envelope (verify with
+        // `decodeAndVerifySessionAttestation`) for the passkey lane, or a
+        // session-signer ECDSA envelope for the web2-credential lane.
+        // With `policy.session` the passkey lane mints a device-bound v2 token
+        // (workspace decision 0055): the envelope names the caller's fresh device
+        // key, expires with its tier, and is useless without that key's proofs.
+        let attestation;
+        if (this.config.genesis.kind === 'session') {
+            if (policy.session) {
+                throw new Error('[cofferdam-sdk] device-bound sessions need a passkey genesis; the session-signer lane signs csa-sess1.');
+            }
+            attestation = await this.signSessionModeAttestation(fields);
+        }
+        else if (policy.session) {
+            const cap = SESSION_TIER_MAX_LIFETIME_MS[policy.session.tier];
+            const ttlMs = Math.min(policy.session.ttlMs ?? cap, cap);
+            attestation = await signSessionAttestationV2({
+                signer: this.signer,
+                publicKey: await this.publicKey(),
+                fields: {
+                    ...fields,
+                    expiresAt: issuedAt + ttlMs,
+                    aud: policy.session.audience ?? CSA_AUDIENCE_PLANE,
+                    tier: policy.session.tier,
+                    jkt: jwkThumbprint(await policy.session.deviceKey.publicKey()),
+                },
+            });
+        }
+        else {
+            attestation = await signSessionAttestation({
+                signer: this.signer,
+                publicKey: await this.publicKey(),
+                fields,
+            });
+        }
+        const migrationStatus = this.config.genesis.kind === 'session' ? 'pending' : 'enrolled';
+        return {
+            appPseudonym,
+            accountAddress,
+            verified,
+            // Nationality, age and OFAC claims are not on-chain and the plane does not
+            // issue them yet; the native provider never asserts what it did not read.
+            verifiedClaims: null,
+            scopeKey,
+            sessionToken: encodeSessionToken({
+                scope: this.config.scope,
+                appPseudonym,
+                accountAddress,
+                chainId: this.config.chainId,
+                issuedAt,
+            }),
+            attestation,
+            authority: this.genesisDescriptor(),
+            migrationStatus,
+            accountDeployed: deployed,
+        };
+    }
+    signOut() {
+        // No persistent state beyond the cached derivations; chain state is on-chain.
+    }
+    async getAuthorityState() {
+        const accountAddress = await this.getAccountAddress();
+        const deployed = await this.isDeployed();
+        const isSession = this.config.genesis.kind === 'session';
+        if (deployed) {
+            const account = new EthContract(accountAddress, ACCOUNT_ABI, this.chainProvider);
+            const [passkeyCount, upgradeLocked] = await Promise.all([
+                account.passkeyCount(),
+                account.upgradeLocked(),
+            ]);
+            return {
+                active: this.genesisDescriptor(),
+                passkeyCount: Number(passkeyCount),
+                upgradeLocked,
+                accountDeployed: true,
+                migrationStatus: isSession ? (Number(passkeyCount) > 0 ? 'enrolled' : 'pending') : 'enrolled',
+            };
+        }
+        // Counterfactual. Passkey genesis: the bootstrap config holds exactly one
+        // passkey and the ratchet is conceptually locked. Session genesis: a web2
+        // credential governs the account, no passkey yet, ratchet open (upgradable).
+        if (isSession) {
+            return {
+                active: this.genesisDescriptor(),
+                passkeyCount: 0,
+                upgradeLocked: false,
+                accountDeployed: false,
+                migrationStatus: 'pending',
+            };
+        }
+        return {
+            active: this.genesisDescriptor(),
+            passkeyCount: 1,
+            upgradeLocked: true,
+            accountDeployed: false,
+            migrationStatus: 'enrolled',
+        };
+    }
+    deviceCapability() {
+        // A passkey signer is present; surface depends on the host app.
+        return {
+            hasPlatformAuthenticator: true,
+            inBrowserPasskeyReliable: false,
+            nativeAppReachable: false,
+        };
+    }
+    // ── Account lifecycle ─────────────────────────────────────────────────────
+    /** The counterfactual smart-account address for the configured user. */
+    async getAccountAddress() {
+        if (this.cachedAddress)
+            return this.cachedAddress;
+        const factory = new EthContract(this.config.contracts.factory, FACTORY_ABI, this.chainProvider);
+        const config = await this.bootstrapConfig();
+        this.cachedAddress = (await factory.getFunction('getAddress')(this.genesisModule(), config, this.config.genesisPermission, this.salt()));
+        return this.cachedAddress;
+    }
+    /** Whether the smart account has been deployed on-chain. */
+    async isDeployed() {
+        const addr = await this.getAccountAddress();
+        const code = await this.chainProvider.getCode(addr);
+        return code !== undefined && code !== null && code !== '0x';
+    }
+    /**
+     * Deploy the counterfactual account (idempotent) and return its address.
+     * With `relayerUrl` the deployment IS the first sponsored UserOp: a no-op
+     * self-call whose `initCode` makes the EntryPoint create the account, paid by
+     * the paymaster. With `deployerPrivateKey` (PoC) the factory is called
+     * directly from that funded key.
+     */
+    async ensureDeployed() {
+        const addr = await this.getAccountAddress();
+        if (await this.isDeployed())
+            return addr;
+        if (this.config.relayerUrl) {
+            await this.sendTransaction({ to: addr, data: '0x' });
+            return addr;
+        }
+        if (!this.config.deployerPrivateKey) {
+            throw new Error('[cofferdam-sdk] ensureDeployed: configure relayerUrl (the first sponsored op ' +
+                'deploys the account) or deployerPrivateKey (PoC, local chains only).');
+        }
+        const deployer = new EthWallet(this.config.deployerPrivateKey, new JsonRpcProvider(this.config.rpcUrl));
+        const factory = new EthContract(this.config.contracts.factory, FACTORY_ABI, deployer);
+        const config = await this.bootstrapConfig();
+        const tx = (await factory.getFunction('deployAccount')(this.genesisModule(), config, this.config.genesisPermission, this.salt()));
+        await tx.wait();
+        return addr;
+    }
+    /**
+     * The factory call that deploys this account, for a batch another account
+     * sends: the generation move deploys the new account from the old one in
+     * its one op (workspace decision 0114, `buildGenerationMove`'s `deploy`).
+     * `deployAccount` is open and idempotent, so whoever calls it deploys the
+     * same account, and a second call is a no-op. Reads the passkey's public key
+     * only: no prompt.
+     */
+    async deploymentCall() {
+        return {
+            to: this.config.contracts.factory,
+            value: 0n,
+            data: FACTORY_IFACE.encodeFunctionData('deployAccount', [
+                this.genesisModule(),
+                await this.bootstrapConfig(),
+                this.config.genesisPermission,
+                this.salt(),
+            ]),
+        };
+    }
+    // ── Transactions ───────────────────────────────────────────────────────────
+    /**
+     * Whether the account can pay for an unsponsored op (decision 0080's mainnet
+     * test lane, where `paymasterAndData` is empty and the account prefunds the
+     * EntryPoint itself): `required` is the most the EntryPoint takes before
+     * running it, (verification + call + preVerificationGas) × the price
+     * `sendTransaction` would sign now, with the deploy's verification gas while
+     * the account is counterfactual; `available` is the account's balance plus
+     * its EntryPoint deposit. With `'l1-fee'` the op's preVerificationGas is
+     * known only once the op is built, so `preVerificationGasAllowance` stands in
+     * for it. A read, never a send: the price moves before the op is signed.
+     */
+    async prefundCheck(opts = {}) {
+        const account = await this.getAccountAddress();
+        const entryPointAddress = await this.entryPointAddress();
+        const entryPoint = new EthContract(entryPointAddress, ENTRY_POINT_ABI, this.chainProvider);
+        const [code, feeData, balance, deposit] = await Promise.all([
+            this.chainProvider.getCode(account),
+            this.chainProvider.getFeeData(),
+            this.chainProvider.getBalance(account),
+            entryPoint.balanceOf(account),
+        ]);
+        const deployed = code !== undefined && code !== null && code !== '0x';
+        const pvgSetting = this.config.preVerificationGas;
+        const price = pvgSetting === 'l1-fee' ? l1LaneGasPrice(feeData) : (feeData.gasPrice ?? 1000000000n);
+        const callGasLimit = opts.gasLimit ?? this.config.defaultGasLimit;
+        const verificationGasLimit = deployed ? callGasLimit : callGasLimit + DEPLOY_VERIFICATION_GAS;
+        const pvg = pvgSetting === 'l1-fee' ? (opts.preVerificationGasAllowance ?? L1_PVG_ALLOWANCE) : pvgSetting;
+        const required = (verificationGasLimit + callGasLimit + pvg) * price;
+        return { account, deployed, required, available: balance + deposit };
+    }
+    /**
+     * Submit an ERC-4337 UserOperation from the smart account, signed by the
+     * passkey authority and, by default, sponsored by the paymaster. The UserOp's
+     * callData encodes `account.execute(target, value, data)`, which the EntryPoint
+     * calls after `validateUserOp` succeeds. A not-yet-deployed account is
+     * created by this op: with `relayerUrl` the op carries `initCode`; with the
+     * PoC deployer key the factory is called first.
+     *
+     * Resolves with the receipt of the transaction that ran the op, only once the
+     * op's `UserOperationEvent.success` is true. Throws `UserOpRelayError` when
+     * the plane refuses (`execution_reverted`: nothing sent; `user_op_reverted`:
+     * mined and reverted) and `UserOperationFailedError` when the op reverted,
+     * did not run, or its receipt cannot be read in time (`unknown`).
+     */
+    async sendTransaction(req) {
+        // ── Build the callData: account.execute(target, value, data) ───────────
+        const executeData = ACCOUNT_IFACE.encodeFunctionData('execute', [
+            req.to,
+            req.value ?? 0n,
+            req.data ?? '0x',
+        ]);
+        return this.sendCallData(executeData, req);
+    }
+    /**
+     * `sendTransaction` for several calls in one UserOperation: the callData is
+     * `account.executeBatch(targets, values, data)` (`encodeExecuteBatch`), so
+     * the calls land in one transaction, in order, or none does. Same signing,
+     * sponsorship, relay and receipt rules as `sendTransaction`.
+     */
+    async sendBatch(calls, opts = {}) {
+        return this.sendCallData(encodeExecuteBatch(calls), opts);
+    }
+    /** Signs and submits one UserOperation whose callData is `callData` (an `execute` or `executeBatch`). */
+    async sendCallData(callData, req) {
+        const accountAddress = await this.getAccountAddress();
+        const deployed = await this.isDeployed();
+        const viaRelayer = Boolean(this.config.relayerUrl);
+        if (!deployed && !viaRelayer) {
+            if (!this.config.deployerPrivateKey) {
+                throw new Error('[cofferdam-sdk] sendTransaction: account is not deployed; configure relayerUrl ' +
+                    '(the op carries initCode) or deployerPrivateKey (PoC). Call ensureDeployed() first.');
+            }
+            await this.ensureDeployed();
+        }
+        const initCode = !deployed && viaRelayer
+            ? buildInitCode(this.config.contracts.factory, FACTORY_IFACE, this.genesisModule(), await this.bootstrapConfig(), this.config.genesisPermission, this.salt())
+            : '0x';
+        const usePaymaster = req.usePaymaster ?? this.config.usePaymaster;
+        const paymaster = this.config.contracts.paymaster;
+        if (usePaymaster && !paymaster) {
+            throw new Error('[cofferdam-sdk] sendTransaction: usePaymaster requires contracts.paymaster.');
+        }
+        const entryPointAddress = await this.entryPointAddress();
+        const entryPoint = new EthContract(entryPointAddress, ENTRY_POINT_ABI, this.chainProvider);
+        // ── Get the account nonce from the EntryPoint ─────────────────────────
+        const nonce = await entryPoint.getNonce(accountAddress, 0n);
+        // ── Pack gas fields (the v0.7 layout, which v0.9 keeps) ───────────────
+        const feeData = await this.chainProvider.getFeeData();
+        const pvgSetting = this.config.preVerificationGas;
+        const gasPrice = pvgSetting === 'l1-fee' ? l1LaneGasPrice(feeData) : (feeData.gasPrice ?? 1000000000n);
+        const callGasLimit = req.gasLimit ?? this.config.defaultGasLimit;
+        const verificationGasLimit = initCode === '0x' ? callGasLimit : callGasLimit + DEPLOY_VERIFICATION_GAS;
+        const accountGasLimits = packGasLimits(verificationGasLimit, callGasLimit);
+        const gasFees = packGasFees(gasPrice, gasPrice); // priority = base for simplicity
+        const authorityId = req.authorityId ?? this.config.authorityId;
+        // ── Build the PackedUserOperation ─────────────────────────────────────
+        const userOp = {
+            sender: accountAddress,
+            nonce,
+            initCode,
+            callData,
+            accountGasLimits,
+            preVerificationGas: pvgSetting === 'l1-fee' ? 0n : pvgSetting,
+            gasFees,
+            paymasterAndData: usePaymaster && paymaster
+                ? solidityPacked(['address', 'uint128', 'uint128'], [paymaster, verificationGasLimit, 100000n])
+                : '0x',
+            signature: '0x', // placeholder — set after hashing
+        };
+        // ── preVerificationGas for the L1 data fee, before the hash is signed ──
+        if (pvgSetting === 'l1-fee') {
+            userOp.preVerificationGas = await estimateL1PreVerificationGas({
+                runner: this.chainProvider,
+                chainId: this.config.chainId,
+                entryPoint: entryPointAddress,
+                // A large stand-in value, so its word in the calldata is as non-zero as the real one.
+                userOp: { ...userOp, preVerificationGas: (1n << 32n) - 1n, signature: standInSignature(authorityId) },
+                maxFeePerGas: gasPrice,
+            });
+        }
+        // ── Get the userOpHash from the EntryPoint ────────────────────────────
+        const userOpHash = await entryPoint.getUserOpHash(userOp);
+        // ── Sign the hash with the genesis authority (prefixed with authorityId) ──
+        const innerSignature = await this.signInner(accountAddress, userOpHash);
+        const signature = solidityPacked(['uint256', 'bytes'], [authorityId, innerSignature]);
+        // ── Set the signature and submit ──────────────────────────────────────
+        const finalUserOp = { ...userOp, signature };
+        // Production: the plane's relayer bundles the op (and is refunded by the
+        // paymaster). Its 202 says only that the op was sent: whatever its
+        // `receipt` field says, the op's own event decides (decision 0080 (3)).
+        if (this.config.relayerUrl) {
+            let txHash;
+            try {
+                ;
+                ({ txHash } = await relayUserOperation({
+                    relayerUrl: this.config.relayerUrl,
+                    userOp: finalUserOp,
+                    entryPoint: entryPointAddress,
+                    chainId: this.config.chainId,
+                    fetchImpl: this.config.fetchImpl,
+                }));
+            }
+            catch (err) {
+                // A 5xx after the pre-flights (`relay_failed`), or a connection that
+                // dropped before the plane answered (fetch's `TypeError`), can follow a
+                // send the node accepted: look the op up before reporting a failure.
+                if ((err instanceof UserOpRelayError && mayHaveBeenSent(err)) || err instanceof TypeError) {
+                    return findUserOperation({
+                        provider: this.chainProvider,
+                        entryPoint: entryPointAddress,
+                        userOpHash,
+                        txHash: err instanceof UserOpRelayError ? (err.txHash ?? '') : '',
+                        timeoutMs: this.config.receiptTimeoutMs,
+                    });
+                }
+                throw err;
+            }
+            return confirmUserOperation({
+                provider: this.chainProvider,
+                entryPoint: entryPointAddress,
+                userOpHash,
+                txHash,
+                timeoutMs: this.config.receiptTimeoutMs,
+            });
+        }
+        // PoC: the deployer key doubles as the bundler and submits handleOps itself.
+        // Create a fresh provider+wallet for the bundler to avoid stale nonce
+        // caching when ensureDeployed used the same key via the shared provider.
+        const bundlerProvider = new JsonRpcProvider(this.config.rpcUrl);
+        const bundler = this.config.deployerPrivateKey
+            ? new EthWallet(this.config.deployerPrivateKey, bundlerProvider)
+            : null;
+        if (!bundler) {
+            throw new Error('[cofferdam-sdk] sendTransaction: configure relayerUrl (production) or ' +
+                'deployerPrivateKey (PoC) to submit the UserOp bundle.');
+        }
+        const entryPointWithSigner = new EthContract(entryPointAddress, ENTRY_POINT_ABI, bundler);
+        const tx = (await entryPointWithSigner.handleOps([finalUserOp], bundler.getAddress()));
+        return confirmUserOperation({
+            provider: bundlerProvider,
+            entryPoint: entryPointAddress,
+            userOpHash,
+            txHash: tx.hash,
+            timeoutMs: this.config.receiptTimeoutMs,
+        });
+    }
+    // ── Authority management (multi-device) ─────────────────────────────────────
+    /**
+     * Enumerate the account's on-chain authority registry: every device passkey
+     * (High), Partner passkey and managed/Self authority, with each High's
+     * `probationEndsAt`. Skips never-populated (`None`) slots. On a counterfactual (not-yet-deployed) account, returns the single
+     * bootstrap passkey at id 0.
+     */
+    async listAuthorities() {
+        const passkeyModule = this.config.contracts.passkeyModule.toLowerCase();
+        const ownConfig = (await this.bootstrapConfig()).toLowerCase();
+        if (!(await this.isDeployed())) {
+            const desc = this.genesisDescriptor();
+            const isPasskey = this.config.genesis.kind !== 'session';
+            return [
+                {
+                    id: 0,
+                    module: this.genesisModule(),
+                    tier: desc.tier,
+                    kind: desc.kind,
+                    active: true,
+                    isPasskey,
+                    isSelf: true,
+                    config: ownConfig,
+                    probationEndsAt: null,
+                },
+            ];
+        }
+        const account = new EthContract(await this.getAccountAddress(), ACCOUNT_ABI, this.chainProvider);
+        const count = Number((await account.authorityCount()));
+        const records = [];
+        for (let id = 0; id < count; id++) {
+            const [module, tierNum, active, config] = (await account.getAuthority(id));
+            const tier = TIER_BY_ENUM[Number(tierNum)];
+            if (!tier)
+                continue; // Tier.None — skip.
+            const isPasskey = module.toLowerCase() === passkeyModule;
+            // Only a High can be probationary; the getter is 0 for every other tier.
+            const probationEnd = tier === 'high' ? Number((await account.probationEndsAt(id))) : 0;
+            records.push({
+                id,
+                module,
+                tier,
+                kind: kindForRecord(tier, isPasskey),
+                active,
+                isPasskey,
+                isSelf: config.toLowerCase() === ownConfig,
+                config,
+                probationEndsAt: probationEnd > 0 ? probationEnd : null,
+            });
+        }
+        return records;
+    }
+    /**
+     * Resolve the authority id whose config matches THIS provider's signer public
+     * key. The bootstrap device is id 0; a backup device discovers its own id
+     * (1/2) here so it can sign management txs. Throws if the key is not an active
+     * authority on the account.
+     */
+    async resolveOwnAuthorityId() {
+        const mine = (await this.listAuthorities()).find((r) => r.isSelf && r.active);
+        if (!mine) {
+            throw new Error("[cofferdam-sdk] resolveOwnAuthorityId: this device's passkey is not an " +
+                'active authority on the account (was it revoked, or is this the wrong account?).');
+        }
+        return mine.id;
+    }
+    /**
+     * Add a backup device passkey as a new High-tier authority via a self-call to
+     * `addAuthority`, authorised by `authorityId` (a High signer; default the
+     * provider's). Fails fast with `PasskeyCapReachedError` if already at the cap.
+     */
+    async addBackupPasskey(pub, opts = {}) {
+        const state = await this.getAuthorityState();
+        if (state.passkeyCount >= MAX_PASSKEYS)
+            throw new PasskeyCapReachedError();
+        const data = ACCOUNT_IFACE.encodeFunctionData('addAuthority', [
+            this.config.contracts.passkeyModule,
+            encodePasskeyConfig(pub),
+            NO_PERMISSION,
+        ]);
+        return this.sendTransaction({
+            to: await this.getAccountAddress(),
+            data,
+            authorityId: opts.authorityId,
+        });
+    }
+    /**
+     * Revoke (deactivate) an authority by id via a self-call to `revokeAuthority`,
+     * authorised by `authorityId` (a High signer; default the provider's). The
+     * contract decrements `passkeyCount` if the target was an active passkey.
+     */
+    async revokeAuthority(targetId, opts = {}) {
+        const data = ACCOUNT_IFACE.encodeFunctionData('revokeAuthority', [targetId]);
+        return this.sendTransaction({
+            to: await this.getAccountAddress(),
+            data,
+            authorityId: opts.authorityId,
+        });
+    }
+    /**
+     * Enrol the FIRST device passkey from a web2-credential (session) account and
+     * FIRE THE ONE-WAY RATCHET: the account gains a High-tier passkey and every
+     * LowUntrusted authority (the original web2 login) is permanently deactivated
+     * (workspace `docs/architecture/identity.md`). This is the single action a LowUntrusted
+     * authority may perform. The new passkey is this provider's `signer` (the PoC
+     * deterministic passkey by default; pass a hardware/WebAuthn signer in prod).
+     *
+     * Only valid in the session lane; the passkey lane is already High-tier.
+     */
+    async enrollFirstPasskey(_opts = { lane: 'in_browser' }) {
+        if (this.config.genesis.kind !== 'session') {
+            throw new Error('[cofferdam-sdk] enrollFirstPasskey: account was bootstrapped from a passkey ' +
+                '(already High-tier). This upgrade path is for web2-credential (session) accounts.');
+        }
+        throw new Error('[cofferdam-sdk] enrollFirstPasskey: decision 0016 replaced the ratchet with the co-signed ' +
+            'enrollFirstHigh ceremony (the new passkey\'s assertion over firstHighChallenge plus the ' +
+            "plane's POST /v1/ceremony/first-high attestation); the SDK client for it is not written yet.");
+    }
+    // ── Generations (decisions 0025 Layer A and 0114) ─────────────────────────
+    /**
+     * Sign the succession statement as this (previous-generation) account:
+     * `successor`, the same passkey's account under `successorFactory`,
+     * succeeds it. The configured authority (a High passkey; the genesis one,
+     * for the plane's same-passkey check) signs the statement's digest through
+     * the account's ERC-1271 wrapping (`replaySafeHash`). The passkey lane only.
+     */
+    async signSuccession(o) {
+        if (this.config.genesis.kind === 'session') {
+            throw new Error('[cofferdam-sdk] signSuccession: only a High passkey signs a succession (decision 0025)');
+        }
+        // The plane derives both accounts from the signing authority's own config and this salt: only the genesis
+        // passkey's provider, deriving its own address, can sign a statement it accepts.
+        if (this.pinnedAddress || this.config.authorityId !== 0) {
+            throw new Error('[cofferdam-sdk] signSuccession: sign with the genesis passkey on the phone that derives the account');
+        }
+        const previous = await this.getAccountAddress();
+        const statement = {
+            previous,
+            successor: getAddress(o.successor),
+            successorFactory: getAddress(o.successorFactory),
+            salt: this.salt(),
+            authorityId: BigInt(this.config.authorityId),
+            issuedAt: o.issuedAt ?? Math.floor(Date.now() / 1000),
+        };
+        const digest = accountReplaySafeHash(this.config.chainId, previous, successionDigest(this.config.chainId, statement));
+        const inner = await this.signer.sign(getBytes(digest));
+        return { statement, signature: solidityPacked(['uint256', 'bytes'], [statement.authorityId, inner]) };
+    }
+    // ── Internals ──────────────────────────────────────────────────────────────
+    /**
+     * The EntryPoint of the factory's generation: `contracts.entryPoint` when
+     * given, which must equal the factory's, else the factory's `ENTRY_POINT()`
+     * (decision 0114). Read once; a failed read is retried on the next call.
+     */
+    async entryPointAddress() {
+        if (!this.cachedEntryPoint) {
+            const factory = new EthContract(this.config.contracts.factory, FACTORY_ABI, this.chainProvider);
+            const configured = this.config.contracts.entryPoint;
+            this.cachedEntryPoint = factory.getFunction('ENTRY_POINT')().then((pinned) => {
+                const address = getAddress(pinned);
+                if (configured && getAddress(configured) !== address) {
+                    throw new Error(`[cofferdam-sdk] contracts.entryPoint ${configured} is not the factory's EntryPoint ${address}`);
+                }
+                return address;
+            });
+            this.cachedEntryPoint.catch(() => {
+                this.cachedEntryPoint = null;
+            });
+        }
+        return this.cachedEntryPoint;
+    }
+    salt() {
+        return keccak256(toUtf8Bytes(`cofferdam-native-account|${this.config.userId}`));
+    }
+    async publicKey() {
+        if (!this.cachedPublicKey) {
+            this.cachedPublicKey = await this.signer.publicKey();
+        }
+        return this.cachedPublicKey;
+    }
+    /** Genesis authority module address (passkey module or session module). */
+    genesisModule() {
+        return this.config.genesis.kind === 'session'
+            ? this.config.genesis.module
+            : this.config.contracts.passkeyModule;
+    }
+    /** Resolve (and cache) the server session-signer address. */
+    async sessionSignerAddress() {
+        if (this.config.genesis.kind !== 'session') {
+            throw new Error('[cofferdam-sdk] sessionSignerAddress called outside the session lane.');
+        }
+        if (!this.cachedSessionSignerAddress) {
+            this.cachedSessionSignerAddress = await this.config.genesis.sessionSigner.getAddress();
+        }
+        return this.cachedSessionSignerAddress;
+    }
+    /**
+     * Genesis authority config blob: `abi.encode(qx, qy)` for the passkey lane, or
+     * `abi.encode(sessionSigner)` for the web2-credential (session) lane.
+     */
+    async bootstrapConfig() {
+        if (this.config.genesis.kind === 'session') {
+            return encodeSessionConfig(await this.sessionSignerAddress());
+        }
+        return encodePasskeyConfig(await this.publicKey());
+    }
+    /** The descriptor for the configured genesis authority. */
+    genesisDescriptor() {
+        if (this.config.genesis.kind === 'session') {
+            const tier = this.config.genesis.tier;
+            const kind = this.config.genesis.authorityKind ?? (tier === 'low_managed' ? 'polis_sso' : 'password');
+            return { kind, tier };
+        }
+        return { kind: 'passkey', tier: 'high' };
+    }
+    /** Sign an account digest with the genesis authority's inner signature. */
+    async signInner(account, digest) {
+        if (this.config.genesis.kind === 'session') {
+            return signSessionInner(this.config.genesis.sessionSigner, account, digest);
+        }
+        return this.signer.sign(getBytes(digest));
+    }
+    /**
+     * Session-lane attestation: an ECDSA envelope signed by the server session
+     * signer over the security-relevant sign-in fields. Honest about its origin
+     * (the legacy-auth bridge vouched), distinct from the P-256 `csa1:` passkey
+     * attestation. Format: `csa-sess1.<base64url(json)>.<0x sig>`.
+     */
+    async signSessionModeAttestation(fields) {
+        if (this.config.genesis.kind !== 'session') {
+            throw new Error('[cofferdam-sdk] signSessionModeAttestation called outside the session lane.');
+        }
+        const bytes = new TextEncoder().encode(JSON.stringify(fields));
+        const digest = keccak256(bytes);
+        const sig = await this.config.genesis.sessionSigner.signMessage(getBytes(digest));
+        return `csa-sess1.${bytesToBase64url(bytes)}.${sig}`;
+    }
+    /**
+     * `NullifierRegistry.isAccountBound(account)`: whether a Self.xyz passport is
+     * bound to this account on-chain. False when no registry address is
+     * configured or the read fails, so a verifier is never told more than the
+     * chain says.
+     */
+    async isAccountBound(accountAddress) {
+        const registry = this.config.contracts.nullifierRegistry;
+        if (!registry)
+            return false;
+        try {
+            const address = accountAddress ?? (await this.getAccountAddress());
+            const contract = new EthContract(registry, NULLIFIER_REGISTRY_ABI, this.chainProvider);
+            return Boolean(await contract.isAccountBound(address));
+        }
+        catch {
+            return false;
+        }
+    }
+    enforcePolicy(policy, verified) {
+        // The native provider holds no nationality, age or OFAC claim (none is
+        // on-chain, and the plane does not issue them yet), so a policy that needs
+        // one cannot be satisfied honestly: fail closed rather than pass silently.
+        if (policy.allowedCountries || policy.blockedCountries || policy.requireClaims) {
+            throw new SignInRejected('self_verification_failed', '[cofferdam-sdk] country and claim policies need Self claims the native provider does not hold; only the on-chain binding (`verified`) is known');
+        }
+        if (policy.enforceSelfBeforeAccount && !verified) {
+            throw new SignInRejected('self_verification_failed', '[cofferdam-sdk] the account is not Self-bound and the policy requires Self before account');
+        }
+    }
+}
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function encodeSessionToken(payload) {
+    // Portable base64url (no `btoa` — unavailable in React Native).
+    const bytes = new TextEncoder().encode(JSON.stringify(payload));
+    return `native.${bytesToBase64url(bytes)}`;
+}
+/**
+ * Pack two uint128 gas values into a single bytes32 for ERC-4337 v0.7.
+ * High 128 bits = verificationGasLimit, low 128 bits = callGasLimit.
+ */
+function packGasLimits(verificationGasLimit, callGasLimit) {
+    const mask = (1n << 128n) - 1n;
+    const packed = (verificationGasLimit & mask) << 128n | (callGasLimit & mask);
+    return '0x' + packed.toString(16).padStart(64, '0');
+}
+/**
+ * Pack maxPriorityFeePerGas and maxFeePerGas into a bytes32 for ERC-4337 v0.7.
+ * High 128 bits = maxPriorityFeePerGas, low 128 bits = maxFeePerGas.
+ */
+function packGasFees(maxPriorityFeePerGas, maxFeePerGas) {
+    const mask = (1n << 128n) - 1n;
+    const packed = (maxPriorityFeePerGas & mask) << 128n | (maxFeePerGas & mask);
+    return '0x' + packed.toString(16).padStart(64, '0');
+}
+/** The tip used when the node's own suggestion cannot be read: 0.001 gwei, Base's usual. */
+export const L1_LANE_FALLBACK_TIP = 1000000n;
+/**
+ * The op's price on the unsponsored mainnet lane (`preVerificationGas:
+ * 'l1-fee'`): 2 × the latest base fee + the node's tip. The lane refuses a
+ * price under the base fee (`fee_too_low`), and `eth_gasPrice` (base fee + a
+ * small tip) falls under it when the base fee rises before the plane checks,
+ * hence the doubled base fee. ethers' `getFeeData` substitutes 1 gwei for the
+ * tip when `eth_maxPriorityFeePerGas` fails, which the lane's 1 gwei cap
+ * refuses (`fee_too_high`), so its tip is never used: the base fee is
+ * recovered from its `maxFeePerGas = 2 × base + tip`, and the tip is
+ * `eth_gasPrice` minus the base fee (op-geth's suggestion), else
+ * `L1_LANE_FALLBACK_TIP`.
+ */
+export function l1LaneGasPrice(fee) {
+    if (fee.maxFeePerGas === null || fee.maxPriorityFeePerGas === null)
+        return fee.gasPrice ?? 1000000000n;
+    const base = (fee.maxFeePerGas - fee.maxPriorityFeePerGas) / 2n;
+    const tip = fee.gasPrice !== null && fee.gasPrice > base ? fee.gasPrice - base : L1_LANE_FALLBACK_TIP;
+    return 2n * base + tip;
+}
+/**
+ * `prefundCheck`'s stand-in for an `'l1-fee'` op's preVerificationGas: the L1
+ * data fee of a bind (a few kilobytes of proof) at Base's prices is far under
+ * it, so the figure errs high.
+ */
+export const L1_PVG_ALLOWANCE = 500000n;
+//# sourceMappingURL=NativeAccountProvider.js.map
