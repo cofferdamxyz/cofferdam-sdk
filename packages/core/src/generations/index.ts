@@ -84,7 +84,10 @@ export function previousGenerations(
   const current = getAddress(currentFactory)
   return table
     .filter((g) => g.chainId === chainId && getAddress(g.factory) !== current)
-    .sort((a, b) => (a.since < b.since ? 1 : a.since > b.since ? -1 : 0))
+    // Newest first; the table's order breaks a tie (a later row is newer).
+    .map((g, i) => ({ g, i }))
+    .sort((a, b) => (a.g.since < b.g.since ? 1 : a.g.since > b.g.since ? -1 : b.i - a.i))
+    .map(({ g }) => g)
 }
 
 /** The listed generation whose factory is `factory` on `chainId`, or null. */
@@ -143,17 +146,23 @@ export function hasBalances(b: GenerationBalances): boolean {
  * previous generation's account to `to`, the current generation's address for
  * the same passkey: each token's `transfer`, then the EntryPoint deposit's
  * `withdrawTo`, then the ETH. Sent with the previous generation's
- * `NativeAccountProvider.sendBatch`, its own EntryPoint and paymaster; the
- * paymaster pays the gas, so the whole ETH balance moves. Throws when there is
- * nothing to move or `to` is not an address.
+ * `NativeAccountProvider.sendBatch`, its own EntryPoint and paymaster. The
+ * op must be sponsored: the whole ETH balance moves, so an account paying its
+ * own gas would revert the batch. The batch is all or nothing, so a token that
+ * refuses the transfer (paused, a blocklist) stops the whole move. Throws when
+ * there is nothing to move, a token is listed twice or `to` is not an address.
  */
 export function buildGenerationMove(to: string, balances: GenerationBalances, entryPoint: string): NativeBatchCall[] {
   const recipient = getAddress(to)
   const calls: NativeBatchCall[] = []
+  const seen = new Set<string>()
   for (const t of balances.tokens) {
+    const token = getAddress(t.token)
+    if (seen.has(token)) throw new RangeError('[cofferdam-sdk] buildGenerationMove: a token listed twice')
+    seen.add(token)
     if (t.amount < 0n) throw new RangeError('[cofferdam-sdk] buildGenerationMove: a negative balance')
     if (t.amount === 0n) continue
-    calls.push({ to: getAddress(t.token), data: ERC20_IFACE.encodeFunctionData('transfer', [recipient, t.amount]) })
+    calls.push({ to: token, data: ERC20_IFACE.encodeFunctionData('transfer', [recipient, t.amount]) })
   }
   if (balances.deposit > 0n) {
     calls.push({ to: getAddress(entryPoint), data: ENTRY_POINT_IFACE.encodeFunctionData('withdrawTo', [recipient, balances.deposit]) })

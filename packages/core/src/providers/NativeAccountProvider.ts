@@ -460,6 +460,7 @@ export class NativeAccountProvider implements CofferdamProvider {
   private cachedAddress: string | null = null
   private cachedSessionSignerAddress: string | null = null
   private cachedEntryPoint: Promise<string> | null = null
+  private readonly pinnedAddress: boolean
 
   constructor(config: NativeAccountProviderConfig) {
     const genesis: GenesisAuthorityConfig = config.genesisAuthority ?? { kind: 'passkey' }
@@ -501,6 +502,7 @@ export class NativeAccountProvider implements CofferdamProvider {
     // A backup device is handed the canonical address; it cannot derive it (its
     // key differs from the bootstrap key). Pin it so all reads/txs target it.
     if (config.accountAddress) this.cachedAddress = config.accountAddress
+    this.pinnedAddress = Boolean(config.accountAddress)
   }
 
   // ── CofferdamProvider ───────────────────────────────────────────────────────
@@ -1090,6 +1092,11 @@ export class NativeAccountProvider implements CofferdamProvider {
   }> {
     if (this.config.genesis.kind === 'session') {
       throw new Error('[cofferdam-sdk] signSuccession: only a High passkey signs a succession (decision 0025)')
+    }
+    // The plane derives both accounts from the signing authority's own config and this salt: only the genesis
+    // passkey's provider, deriving its own address, can sign a statement it accepts.
+    if (this.pinnedAddress || this.config.authorityId !== 0) {
+      throw new Error('[cofferdam-sdk] signSuccession: sign with the genesis passkey on the phone that derives the account')
     }
     const previous = await this.getAccountAddress()
     const statement: AccountSuccession = {

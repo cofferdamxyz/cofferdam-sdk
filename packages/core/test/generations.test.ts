@@ -79,6 +79,8 @@ describe('the move (decision 0025 Layer A)', () => {
     expect(() => buildGenerationMove(TO, empty, ENTRY_POINT_V07)).toThrow(/nothing to move/)
     expect(() => buildGenerationMove(TO, { ...empty, tokens: [{ token: MOCK_USDC, amount: -1n }] }, ENTRY_POINT_V07)).toThrow(/negative/)
     expect(() => buildGenerationMove('0x1234', { ...empty, eth: 1n }, ENTRY_POINT_V07)).toThrow()
+    const twice = { tokens: [{ token: MOCK_USDC, amount: 1n }, { token: MOCK_USDC.toLowerCase(), amount: 1n }], eth: 0n, deposit: 0n }
+    expect(() => buildGenerationMove(TO, twice, ENTRY_POINT_V07)).toThrow(/twice/)
   })
 
   it('reads the tokens, the ETH and the EntryPoint deposit', async () => {
@@ -137,6 +139,8 @@ describe('the succession statement', () => {
     const d = successionDigest(84532, statement)
     expect(d).toBe(manual(84532))
     expect(successionDigest(8453, statement)).not.toBe(d)
+    // The vector cofferdam-api's test/handlesSuccession.test.ts pins too.
+    expect(d).toBe('0x5075ea16dbcb402b30024a5bc90f6d658f39e2eae707b83ea860eb303f817cc5')
     expect(accountReplaySafeHash(84532, previous, d)).toBe(replaySafe(84532, previous, d))
     expect(() => successionDigest(84532, { ...statement, salt: '0x12' })).toThrow(/salt/)
     expect(() => successionDigest(84532, { ...statement, issuedAt: -1 })).toThrow(/issuedAt/)
@@ -159,13 +163,29 @@ describe('the succession statement', () => {
       contracts: { factory: SEPOLIA_V07_FACTORY, passkeyModule: ACCOUNT_GENERATIONS[0]!.passkeyModule },
       userId: 'cofferdam-1',
       signer,
-      accountAddress: previous,
     })
+    ;(provider as unknown as { cachedAddress: string }).cachedAddress = previous // derived, not pinned
     const { statement: s, signature } = await provider.signSuccession({ successor: TO, successorFactory: NEW_FACTORY, issuedAt: statement.issuedAt })
     expect(s).toEqual(statement)
     expect('0x' + signed[0]).toBe(replaySafe(84532, previous, manual(84532)))
     expect(signature).toBe(solidityPacked(['uint256', 'bytes'], [0n, '0xabcd']))
     expect(getBytes(signature).length).toBe(34)
+  })
+
+  it('refuses to sign for a pinned account or another authority than the genesis one', async () => {
+    const signer: PasskeySigner = { publicKey: async () => ({ x: 1n, y: 2n }) as never, sign: async () => '0xabcd' }
+    const base = {
+      scope: 'test',
+      rpcUrl: 'http://127.0.0.1:1',
+      chainId: 84532,
+      contracts: { factory: SEPOLIA_V07_FACTORY, passkeyModule: ACCOUNT_GENERATIONS[0]!.passkeyModule },
+      userId: 'cofferdam-1',
+      signer,
+    }
+    const linked = new NativeAccountProvider({ ...base, accountAddress: previous, authorityId: 1 })
+    await expect(linked.signSuccession({ successor: TO, successorFactory: NEW_FACTORY })).rejects.toThrow(/genesis passkey/)
+    const pinned = new NativeAccountProvider({ ...base, accountAddress: previous })
+    await expect(pinned.signSuccession({ successor: TO, successorFactory: NEW_FACTORY })).rejects.toThrow(/genesis passkey/)
   })
 })
 
