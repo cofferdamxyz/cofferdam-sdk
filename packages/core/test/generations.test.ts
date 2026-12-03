@@ -259,6 +259,20 @@ describe('the linked phones (decision 0025 Layer A)', () => {
     expect(second![2].targets).toEqual([])
   })
 
+  it('adds nothing the new account already holds, and counts its live passkeys against the cap (a retry)', () => {
+    const old = [rec({ id: 0 }), rec({ id: 1, config: '0x' + '22'.repeat(64) }), rec({ id: 2, config: '0x' + '33'.repeat(64) })]
+    const mods = { previous: OLD_MODULE, current: NEW_MODULE }
+    // The first op landed although its outcome was unknown: the retry adds nothing.
+    const held = [rec({ id: 0 }), rec({ id: 1, config: '0x' + '22'.repeat(64) }), rec({ id: 2, config: '0x' + '33'.repeat(64) })]
+    expect(buildAuthorityCarryOver(ACCOUNT, old, mods, held)).toEqual([])
+    // Half landed: only the other one.
+    const half = buildAuthorityCarryOver(ACCOUNT, old, mods, held.slice(0, 2))
+    expect(half.map((c) => ADD.decodeFunctionData('addAuthority', c.data!)[1])).toEqual(['0x' + '33'.repeat(64)])
+    // A third passkey linked on the new account meanwhile: two more would pass the cap.
+    const crowded = [rec({ id: 0 }), rec({ id: 1, config: '0x' + '44'.repeat(64) })]
+    expect(() => buildAuthorityCarryOver(ACCOUNT, old, mods, crowded)).toThrow(/holds 3/)
+  })
+
   it('adds nothing for an account with one passkey, and refuses more passkeys than the account holds', () => {
     expect(buildAuthorityCarryOver(ACCOUNT, [rec({ id: 0 })], { previous: OLD_MODULE, current: NEW_MODULE })).toEqual([])
     const four = [0, 1, 2, 3].map((id) => rec({ id }))

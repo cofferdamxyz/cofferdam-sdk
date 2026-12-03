@@ -224,22 +224,31 @@ const ACCOUNT_IFACE = new Interface([
  * are probationary there (decision 0023), so a linked phone transacts at once
  * and manages authorities after its probation. Partner and Managed grants are
  * not carried: their permissions name the previous generation's world, and a
- * partner re-grants through its own flow. At most `MAX_PASSKEYS` Highs in all.
- * Empty when there is nothing to add.
+ * partner re-grants through its own flow.
+ *
+ * Idempotent against `existing`, the new account's own `listAuthorities`
+ * (its genesis alone while it is counterfactual): a passkey whose config is
+ * already an active authority there is not added again, so a retry after an
+ * op whose outcome was unknown adds nothing twice, and the cap counts the new
+ * account's live passkeys, at most `MAX_PASSKEYS` in all. Empty when there is
+ * nothing to add.
  */
 export function buildAuthorityCarryOver(
   account: string,
   authorities: readonly AuthorityRecord[],
   modules: { previous: string; current: string },
+  existing: readonly AuthorityRecord[] = [],
 ): NativeBatchCall[] {
   const self = getAddress(account)
   const previous = getAddress(modules.previous)
   const current = getAddress(modules.current)
+  const held = new Set(existing.filter((a) => a.active).map((a) => a.config.toLowerCase()))
   const highs = authorities
-    .filter((a) => a.active && a.tier === 'high' && a.id !== 0)
+    .filter((a) => a.active && a.tier === 'high' && a.id !== 0 && !held.has(a.config.toLowerCase()))
     .sort((a, b) => a.id - b.id)
-  if (highs.length + 1 > MAX_PASSKEYS) {
-    throw new RangeError(`[cofferdam-sdk] buildAuthorityCarryOver: ${highs.length + 1} passkeys, the account holds ${MAX_PASSKEYS}`)
+  const live = Math.max(1, existing.filter((a) => a.active && a.tier === 'high').length)
+  if (highs.length > 0 && live + highs.length > MAX_PASSKEYS) {
+    throw new RangeError(`[cofferdam-sdk] buildAuthorityCarryOver: ${live + highs.length} passkeys, the account holds ${MAX_PASSKEYS}`)
   }
   return highs.map((a) => {
     const module = getAddress(a.module) === previous ? current : getAddress(a.module)
