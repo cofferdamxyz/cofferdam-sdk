@@ -156,19 +156,42 @@ export function hasBalances(b: GenerationBalances): boolean {
 }
 
 /**
+ * Call gas for a move whose batch also deploys the new account (`deploy` in
+ * `buildGenerationMove`): the factory's `deployAccount` measured 3.60M on Base
+ * Sepolia (`DEPLOY_VERIFICATION_GAS` in `NativeAccountProvider`), plus the
+ * transfers. Under the plane's 5M call cap, which the SDK's verification limit
+ * (equal to the call limit for a deployed sender) also meets.
+ */
+export const MOVE_WITH_DEPLOY_GAS = 4_500_000n
+
+/**
  * The calls of the one sponsored `executeBatch` that moves every balance of a
  * previous generation's account to `to`, the current generation's address for
- * the same passkey: each token's `transfer`, then the EntryPoint deposit's
- * `withdrawTo`, then the ETH. Sent with the previous generation's
+ * the same passkey: with `deploy` (the new account's
+ * `NativeAccountProvider.deploymentCall()`) first the factory's `deployAccount`,
+ * so the account is on chain when the move lands and the plane accepts its
+ * sessions; then each token's `transfer`, then the EntryPoint deposit's
+ * `withdrawTo`, then the ETH. A batch that deploys needs `MOVE_WITH_DEPLOY_GAS`.
+ * With `deploy` and no balance the batch only deploys (a move whose funds went
+ * before and whose new account was never deployed). Sent with the previous generation's
  * `NativeAccountProvider.sendBatch`, its own EntryPoint and paymaster. The
  * op must be sponsored: the whole ETH balance moves, so an account paying its
  * own gas would revert the batch. The batch is all or nothing, so a token that
  * refuses the transfer (paused, a blocklist) stops the whole move. Throws when
  * there is nothing to move, a token is listed twice or `to` is not an address.
  */
-export function buildGenerationMove(to: string, balances: GenerationBalances, entryPoint: string): NativeBatchCall[] {
+export function buildGenerationMove(
+  to: string,
+  balances: GenerationBalances,
+  entryPoint: string,
+  deploy?: NativeBatchCall,
+): NativeBatchCall[] {
   const recipient = getAddress(to)
   const calls: NativeBatchCall[] = []
+  if (deploy) {
+    if (deploy.value !== undefined && deploy.value !== 0n) throw new RangeError('[cofferdam-sdk] buildGenerationMove: a deploy call with value')
+    calls.push({ to: getAddress(deploy.to), data: deploy.data ?? '0x' })
+  }
   const seen = new Set<string>()
   for (const t of balances.tokens) {
     const token = getAddress(t.token)

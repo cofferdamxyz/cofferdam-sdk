@@ -708,6 +708,27 @@ export class NativeAccountProvider implements CofferdamProvider {
     return addr
   }
 
+  /**
+   * The factory call that deploys this account, for a batch another account
+   * sends: the generation move deploys the new account from the old one in
+   * its one op (workspace decision 0114, `buildGenerationMove`'s `deploy`).
+   * `deployAccount` is open and idempotent, so whoever calls it deploys the
+   * same account, and a second call is a no-op. Reads the passkey's public key
+   * only: no prompt.
+   */
+  async deploymentCall(): Promise<NativeBatchCall> {
+    return {
+      to: this.config.contracts.factory,
+      value: 0n,
+      data: FACTORY_IFACE.encodeFunctionData('deployAccount', [
+        this.genesisModule(),
+        await this.bootstrapConfig(),
+        this.config.genesisPermission,
+        this.salt(),
+      ]),
+    }
+  }
+
   // ── Transactions ───────────────────────────────────────────────────────────
 
   /**

@@ -407,6 +407,7 @@ export {
   generationContracts,
   hasBalances,
   buildGenerationMove,
+  MOVE_WITH_DEPLOY_GAS,
   readGenerationBalances,
   buildAuthorityCarryOver,
   type AccountGeneration,

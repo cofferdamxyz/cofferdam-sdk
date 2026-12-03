@@ -12,6 +12,7 @@ import {
   ENTRY_POINT_EVENTS_ABI,
   GAS_PRICE_ORACLE,
   NativeAccountProvider,
+  PERMISSION_TUPLE,
   L1_LANE_FALLBACK_TIP,
   L1_PVG_ALLOWANCE,
   UserOpRelayError,
@@ -270,5 +271,20 @@ describe('prefundCheck (the unsponsored lane: the account pays)', () => {
     const check = await provider(relay([]), { preVerificationGas: 50_000n }).prefundCheck({ gasLimit: 1_000_000n })
     expect(check.deployed).toBe(true)
     expect(check.required).toBe((1_000_000n + 1_000_000n + 50_000n) * 10_000_000n)
+  })
+})
+
+describe('deploymentCall (the generation move deploys the new account from the old one)', () => {
+  it("calls the factory's open deployAccount with the account's own genesis, without a value", async () => {
+    const call = await provider(relay([])).deploymentCall()
+    expect(call.to).toBe('0x' + '0f'.repeat(20))
+    expect(call.value).toBe(0n)
+    const factory = new Interface([
+      `function deployAccount(address initialModule, bytes initialConfig, ${PERMISSION_TUPLE} initialPermission, bytes32 salt) returns (address)`,
+    ])
+    const [module, config, , salt] = factory.decodeFunctionData('deployAccount', call.data!)
+    expect(String(module).toLowerCase()).toBe('0x' + '0e'.repeat(20))
+    expect(coder.decode(['uint256', 'uint256'], config as string)).toHaveLength(2)
+    expect(salt).toMatch(/^0x[0-9a-f]{64}$/)
   })
 })

@@ -10,6 +10,7 @@ import {
   accountReplaySafeHash,
   buildAuthorityCarryOver,
   buildGenerationMove,
+  MOVE_WITH_DEPLOY_GAS,
   generationByFactory,
   generationContracts,
   hasBalances,
@@ -75,6 +76,20 @@ describe('the move (decision 0025 Layer A)', () => {
       { to: ENTRY_POINT_V07, data: EP.encodeFunctionData('withdrawTo', [TO, 3n]) },
       { to: TO, value: 7n, data: '0x' },
     ])
+  })
+
+  it('deploys the new account first when given its deploy call, and may only deploy', () => {
+    const FACTORY = '0x925E02964EE5F18A05B6Ee720bD8029919A1343E'
+    const deploy = { to: FACTORY.toLowerCase(), value: 0n, data: '0xabcdef' }
+    const calls = buildGenerationMove(TO, { tokens: [{ token: MOCK_USDC, amount: 5n }], eth: 0n, deposit: 0n }, ENTRY_POINT_V07, deploy)
+    expect(calls).toEqual([
+      { to: FACTORY, data: '0xabcdef' },
+      { to: MOCK_USDC, data: ERC20.encodeFunctionData('transfer', [TO, 5n]) },
+    ])
+    const empty = { tokens: [{ token: MOCK_USDC, amount: 0n }], eth: 0n, deposit: 0n }
+    expect(buildGenerationMove(TO, empty, ENTRY_POINT_V07, deploy)).toEqual([{ to: FACTORY, data: '0xabcdef' }])
+    expect(() => buildGenerationMove(TO, empty, ENTRY_POINT_V07, { ...deploy, value: 1n })).toThrow(/with value/)
+    expect(MOVE_WITH_DEPLOY_GAS).toBeLessThanOrEqual(5_000_000n)
   })
 
   it('refuses a move with nothing in it, a negative balance or a bad recipient', () => {
