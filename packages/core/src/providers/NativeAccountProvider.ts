@@ -144,6 +144,11 @@ const FACTORY_IFACE = new Interface(FACTORY_ABI as unknown as string[])
  * 3.60M on Base Sepolia for the decision 0016 account (2026-10-14; 1.36M
  * before the registries and the genesis permission). With the 1.5M call
  * limit the app uses this reaches the plane's 5M verification cap exactly.
+ * The account's code has grown since: a fresh v0.9 account's first op needed
+ * 4.52M of verification in all (its deploy, about 4.47M, and the passkey's
+ * check) on Base Sepolia on 2026-12-03, found by `eth_call` of `handleOps`,
+ * so the 5M the app sends leaves about 0.48M. Measure again before the
+ * account's code grows further.
  */
 const DEPLOY_VERIFICATION_GAS = 3_500_000n
 
