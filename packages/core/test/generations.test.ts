@@ -23,6 +23,8 @@ import {
 const coder = AbiCoder.defaultAbiCoder()
 const SEPOLIA_V07_FACTORY = '0xbfe7c71A3D423316bc8B7C40858eC6B9736847E2'
 const NEW_FACTORY = '0x00000000000000000000000000000000000fac70'
+// Base Sepolia's v0.9 generation (decision 0114, deployed 2026-12-02).
+const V09_FACTORY = '0x925E02964EE5F18A05B6Ee720bD8029919A1343E'
 const MOCK_USDC = '0x8c05Df95F91De2D70e0436B774fc9D1f86FF1f51'
 const PBRL = '0x9762f60740142cF11C0F32C6e24cd3e86016C0f2'
 const TO = '0x00000000000000000000000000000000000000B0'
@@ -31,9 +33,10 @@ describe('the generation table', () => {
   it("lists Base Sepolia's v0.7 generation, which a client on another factory finds as previous", () => {
     const v07 = generationByFactory(84532, SEPOLIA_V07_FACTORY.toLowerCase())
     expect(v07?.entryPoint).toBe(ENTRY_POINT_V07)
-    expect(previousGenerations(84532, NEW_FACTORY).map((g) => g.id)).toEqual(['base-sepolia-1'])
+    expect(previousGenerations(84532, NEW_FACTORY).map((g) => g.id)).toEqual(['base-sepolia-2', 'base-sepolia-1'])
     // The current factory is never its own previous generation; another chain has none.
-    expect(previousGenerations(84532, SEPOLIA_V07_FACTORY)).toEqual([])
+    expect(previousGenerations(84532, V09_FACTORY).map((g) => g.id)).toEqual(['base-sepolia-1'])
+    expect(generationByFactory(84532, V09_FACTORY)?.entryPoint).toBe(ENTRY_POINT_V09)
     expect(previousGenerations(8453, NEW_FACTORY)).toEqual([])
     expect(generationContracts(v07!)).toEqual({
       factory: v07!.factory,

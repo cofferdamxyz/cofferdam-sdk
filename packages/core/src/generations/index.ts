@@ -51,8 +51,8 @@ export interface AccountGeneration {
 
 /**
  * Every generation a client may hold balances in, oldest first. Base Sepolia's
- * first decision 0016 generation (2026-10-14, EntryPoint v0.7) and, once
- * deployed, its v0.9 successor (decision 0114). Earlier factories
+ * first decision 0016 generation (2026-10-14, EntryPoint v0.7) and its v0.9
+ * successor (decision 0114, deployed 2026-12-02). Earlier factories
  * (`0x35CeBf87…1F3D`, `0xC0F4EEd3…bF3E`) used another derivation and are not
  * listed.
  */
@@ -69,6 +69,19 @@ export const ACCOUNT_GENERATIONS: readonly AccountGeneration[] = [
     nullifierRegistry: '0xF025204964A355D3125CF15Bd606B8CFc92FbDB6',
     derivation: 'factory-permission-v1',
     since: '2026-10-14',
+  },
+  {
+    id: 'base-sepolia-2',
+    chainId: 84532,
+    entryPoint: ENTRY_POINT_V09,
+    factory: '0x925E02964EE5F18A05B6Ee720bD8029919A1343E',
+    passkeyModule: '0xd62c4deDeD3E2fEF52c8733aa1c899C7714a87C5',
+    paymaster: '0x2Bb8278ff796969c790ec72ABBA19019b0f528D7',
+    moduleRegistry: '0x5b437804978116fECe00DC1c983C9aDa24d4A8Ad',
+    ceremonyAttesters: '0x44A2B59d5D39f773C2e65469e0Dd3217E53823Af',
+    nullifierRegistry: '0xF025204964A355D3125CF15Bd606B8CFc92FbDB6',
+    derivation: 'factory-permission-v1',
+    since: '2026-12-02',
   },
 ]
 
