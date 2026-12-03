@@ -408,6 +408,7 @@ export {
   hasBalances,
   buildGenerationMove,
   readGenerationBalances,
+  buildAuthorityCarryOver,
   type AccountGeneration,
   type GenerationDerivation,
   type GenerationBalances,

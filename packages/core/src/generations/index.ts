@@ -17,7 +17,8 @@
  * same chain, newest first.
  */
 import { Contract, Interface, getAddress, type ContractRunner } from 'ethers'
-import type { NativeBatchCall } from '../providers/NativeAccountProvider.js'
+import { MAX_PASSKEYS, type AuthorityRecord, type NativeBatchCall } from '../providers/NativeAccountProvider.js'
+import { NO_PERMISSION, PERMISSION_TUPLE } from '../providers/permission.js'
 
 /** ERC-4337 EntryPoint v0.7, preinstalled on Base and Base Sepolia. */
 export const ENTRY_POINT_V07 = '0x0000000071727De22E5E9d8BAf0edAc6f37da032'
@@ -203,4 +204,45 @@ export async function readGenerationBalances(
     ...tokens.map((t) => new Contract(t, BALANCE_ABI, runner).getFunction('balanceOf')(account) as Promise<bigint>),
   ])
   return { eth, deposit, tokens: tokens.map((token, i) => ({ token: getAddress(token), amount: amounts[i]! })) }
+}
+
+// ── The linked phones (decision 0025 Layer A: "re-adds the authorities it held") ─
+
+const ACCOUNT_IFACE = new Interface([
+  `function addAuthority(address newModule, bytes newConfig, ${PERMISSION_TUPLE} permission) returns (uint256 authorityId)`,
+])
+
+/**
+ * The self-calls that give the current generation's account (`account`) the
+ * other High passkeys the previous generation's account held: every active
+ * High of `authorities` (the previous account's `listAuthorities`) except the
+ * genesis one (id 0, which the new account starts with), each as
+ * `addAuthority(module, config, no permission)` on the new account, in the
+ * order they were added there. A High on the previous generation's WebAuthn
+ * module moves to the current generation's (`modules`). Sent as the new
+ * account's own `executeBatch`, signed by the genesis passkey: the added Highs
+ * are probationary there (decision 0023), so a linked phone transacts at once
+ * and manages authorities after its probation. Partner and Managed grants are
+ * not carried: their permissions name the previous generation's world, and a
+ * partner re-grants through its own flow. At most `MAX_PASSKEYS` Highs in all.
+ * Empty when there is nothing to add.
+ */
+export function buildAuthorityCarryOver(
+  account: string,
+  authorities: readonly AuthorityRecord[],
+  modules: { previous: string; current: string },
+): NativeBatchCall[] {
+  const self = getAddress(account)
+  const previous = getAddress(modules.previous)
+  const current = getAddress(modules.current)
+  const highs = authorities
+    .filter((a) => a.active && a.tier === 'high' && a.id !== 0)
+    .sort((a, b) => a.id - b.id)
+  if (highs.length + 1 > MAX_PASSKEYS) {
+    throw new RangeError(`[cofferdam-sdk] buildAuthorityCarryOver: ${highs.length + 1} passkeys, the account holds ${MAX_PASSKEYS}`)
+  }
+  return highs.map((a) => {
+    const module = getAddress(a.module) === previous ? current : getAddress(a.module)
+    return { to: self, data: ACCOUNT_IFACE.encodeFunctionData('addAuthority', [module, a.config, NO_PERMISSION]) }
+  })
 }

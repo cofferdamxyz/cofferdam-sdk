@@ -8,6 +8,7 @@ import {
   ENTRY_POINT_V09,
   NativeAccountProvider,
   accountReplaySafeHash,
+  buildAuthorityCarryOver,
   buildGenerationMove,
   generationByFactory,
   generationContracts,
@@ -17,6 +18,7 @@ import {
   serializeSuccession,
   successionDigest,
   type AccountGeneration,
+  type AuthorityRecord,
   type PasskeySigner,
 } from '../src/index.js'
 
@@ -224,5 +226,42 @@ describe("the provider's EntryPoint", () => {
   it('refuses a configured EntryPoint that is not the factory’s', async () => {
     await expect(provider(ENTRY_POINT_V07).p.entryPointAddress()).rejects.toThrow(/not the factory's EntryPoint/)
     expect(await provider(ENTRY_POINT_V09.toLowerCase()).p.entryPointAddress()).toBe(ENTRY_POINT_V09)
+  })
+})
+
+describe('the linked phones (decision 0025 Layer A)', () => {
+  const ACCOUNT = '0x00000000000000000000000000000000000000c0'
+  const OLD_MODULE = '0xd62c4deDeD3E2fEF52c8733aa1c899C7714a87C5'
+  const NEW_MODULE = '0x00000000000000000000000000000000000000d1'
+  const PARTNER = '0x00000000000000000000000000000000000000e1'
+  const ADD = new Interface([
+    'function addAuthority(address newModule, bytes newConfig, (address[] targets, bytes4[] selectors, bytes32[] codeHashes, bytes4[] codeSelectors, uint256 valueCap, uint48 expiry) permission)',
+  ])
+  const rec = (o: Partial<AuthorityRecord>): AuthorityRecord =>
+    ({ id: 0, module: OLD_MODULE, tier: 'high', kind: 'passkey', active: true, isPasskey: true, isSelf: false, config: '0x' + '11'.repeat(64), probationEndsAt: null, ...o }) as AuthorityRecord
+
+  it("re-adds every other active High on the new account, the old WebAuthn module mapped to the new one", () => {
+    const calls = buildAuthorityCarryOver(
+      ACCOUNT,
+      [
+        rec({ id: 0, isSelf: true }),
+        rec({ id: 2, config: '0x' + '33'.repeat(64) }),
+        rec({ id: 1, config: '0x' + '22'.repeat(64), module: PARTNER }),
+        rec({ id: 3, active: false }),
+        rec({ id: 4, tier: 'partner', module: PARTNER }),
+      ],
+      { previous: OLD_MODULE, current: NEW_MODULE },
+    )
+    expect(calls.map((c) => c.to)).toEqual([getAddress(ACCOUNT), getAddress(ACCOUNT)])
+    const [first, second] = calls.map((c) => ADD.decodeFunctionData('addAuthority', c.data!))
+    expect([first![0], first![1]]).toEqual([getAddress(PARTNER), '0x' + '22'.repeat(64)])
+    expect([second![0], second![1]]).toEqual([getAddress(NEW_MODULE), '0x' + '33'.repeat(64)])
+    expect(second![2].targets).toEqual([])
+  })
+
+  it('adds nothing for an account with one passkey, and refuses more passkeys than the account holds', () => {
+    expect(buildAuthorityCarryOver(ACCOUNT, [rec({ id: 0 })], { previous: OLD_MODULE, current: NEW_MODULE })).toEqual([])
+    const four = [0, 1, 2, 3].map((id) => rec({ id }))
+    expect(() => buildAuthorityCarryOver(ACCOUNT, four, { previous: OLD_MODULE, current: NEW_MODULE })).toThrow(/holds 3/)
   })
 })
