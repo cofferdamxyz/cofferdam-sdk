@@ -7,7 +7,8 @@
 //   - CofferdamAccountFactory4337 — CREATE2 factory for CofferdamAccount4337.
 //   - CofferdamAccount4337        — the ERC-4337 `IAccount` wallet, governed by a
 //                                   High-tier P-256 passkey authority.
-//   - CofferdamPaymaster          — dev/test gas sponsor (production: CDP Paymaster).
+//   - CofferdamPaymaster          — testnet and local gas sponsor for the plane's
+//                                   relayer only (workspace decision 0071).
 //   - PasskeyAuthority            — stateless High-tier P-256 module that verifies
 //                                   raw 64-byte `r || s` signatures. Used with
 //                                   `DeterministicPasskeySigner` (not WebAuthn).
@@ -44,10 +45,16 @@
 // which verifies the raw P-256 signature against the stored public key.
 //
 // Gas sponsorship:
-//   - Production: CDP Paymaster (ERC-7677 hosted service, not deployable locally).
-//     The `paymasterAndData` field is populated server-side via `pm_getPaymasterData`.
-//   - Local dev (simple calls): `CofferdamPaymaster` stub — `paymasterAndData` is
+//   - Mainnet (workspace decision 0101): the plane relays every op, sponsored by
+//     the Safe-owned `CofferdamRelayPaymaster`, which pays only for the plane
+//     relayer's `handleOps`. CDP's Paymaster is an optional lane behind the plane.
+//   - Testnet and local dev (simple calls): `CofferdamPaymaster` —
+//     `paymasterAndData` is
 //     `solidityPacked(address, uint128 verificationGasLimit, uint128 postOpGasLimit)`.
+//     It sponsors only `handleOps` sent by its relayer (`tx.origin`), for accounts
+//     running the factory's code (workspace decision 0071): on Sepolia that is the
+//     plane's relayer behind `relayerUrl`; locally, deploy it with RELAYER_ADDRESS
+//     set to the key that self-bundles (`deployerPrivateKey`).
 //   - Local dev (authority management): pre-fund the account with ETH and set
 //     `usePaymaster: false`. The account pays gas via its own EntryPoint deposit.
 //
@@ -285,8 +292,10 @@ export interface NativeAccountProviderConfig {
     factory: string
     /** `WebAuthnPasskeyAuthority` (High-tier) module address. */
     passkeyModule: string
-    /** `CofferdamPaymaster` address. Required for sponsored (gasless) txs.
-     *  Production: use CDP Paymaster via paymasterService capability instead. */
+    /** The generation's paymaster address. Required for sponsored (gasless) txs.
+     *  It sponsors only ops its relayer submits (`relayerUrl`, or the local
+     *  self-bundling key); on mainnet, the Safe-owned `CofferdamRelayPaymaster`
+     *  (workspace decision 0101). */
     paymaster?: string
     /**
      * The ERC-4337 EntryPoint of the factory's generation (workspace decision
