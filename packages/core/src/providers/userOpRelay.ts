@@ -97,6 +97,9 @@ export function buildInitCode(
  *   - `preflight_unavailable` (503): the plane's node cannot pre-flight; nothing
  *     was sent.
  *   - `rate_limited` (429): nothing was sent; retry later.
+ *   - `relay_refused` (403): the plane's relayer could not send the op and
+ *     nothing was sent (its signer's policy refused it, or the node did not
+ *     take it). Answered at once: no lookup.
  *   - `relay_failed` (502): the plane could not confirm its send, which the
  *     node may still have taken. `NativeAccountProvider.sendTransaction` looks
  *     the op up (as it does when the connection drops before an answer) and
