@@ -110,7 +110,7 @@ import { NO_PERMISSION, PERMISSION_TUPLE, type Permission } from './permission.j
 import { buildInitCode, mayHaveBeenSent, relayUserOperation, UserOpRelayError, type PackedUserOperation } from './userOpRelay.js'
 import { confirmUserOperation, findUserOperation } from './userOpOutcome.js'
 import { estimateL1PreVerificationGas, standInSignature } from './preVerificationGas.js'
-import { builderCodeSuffix, withBuilderCodeSuffix } from '../attribution/builderCode.js'
+import { builderCodeSuffix, builderCodesWithCofferdam, withBuilderCodeSuffix } from '../attribution/builderCode.js'
 import type {
   AuthorityDescriptor,
   AuthorityKind,
@@ -395,13 +395,14 @@ export interface NativeAccountProviderConfig {
   receiptTimeoutMs?: number | undefined
 
   /**
-   * Base Builder Codes (ERC-8021, workspace decision 0122) appended to every
-   * UserOperation's `callData` as a schema 0 suffix, so Base attributes the op
-   * to the app that sent it. The app's own code from Base Dashboard; an
-   * integrator passes its own, never Cofferdam's. Omitted or empty, no suffix.
-   * The suffix is signed with the op, costs 16 gas a non-zero byte, and the
-   * account and every call it makes ignore it. Throws
-   * `InvalidBuilderCodeError` at construction for a code schema 0 cannot carry.
+   * The app's Base Builder Codes (ERC-8021, workspace decision 0122), from Base
+   * Dashboard. Every UserOperation's `callData` ends with a schema 0 suffix of
+   * these codes followed by `COFFERDAM_BUILDER_CODE`, the account's wallet
+   * code, which is always there (question 4): omitted or empty, the suffix
+   * carries Cofferdam's code alone. Repeats are dropped. The suffix is signed
+   * with the op, costs about 16 gas a byte, and the account and every call it
+   * makes ignore it. Throws `InvalidBuilderCodeError` at construction for a
+   * code schema 0 cannot carry.
    */
   builderCodes?: readonly string[] | undefined
 
@@ -431,8 +432,8 @@ interface ResolvedConfig {
   defaultGasLimit: bigint
   preVerificationGas: bigint | 'l1-fee'
   receiptTimeoutMs: number | undefined
-  /** The ERC-8021 suffix of `builderCodes`, or null when none is set. */
-  builderCodeSuffix: string | null
+  /** The ERC-8021 suffix of `builderCodes` and `COFFERDAM_BUILDER_CODE`. */
+  builderCodeSuffix: string
   latencyMs: number
   genesis: GenesisAuthorityConfig
   genesisPermission: Permission
@@ -519,7 +520,7 @@ export class NativeAccountProvider implements CofferdamProvider {
       defaultGasLimit: config.defaultGasLimit ?? 20_000_000n,
       preVerificationGas: config.preVerificationGas ?? 0n,
       receiptTimeoutMs: config.receiptTimeoutMs,
-      builderCodeSuffix: config.builderCodes?.length ? builderCodeSuffix(config.builderCodes) : null,
+      builderCodeSuffix: builderCodeSuffix(builderCodesWithCofferdam(config.builderCodes)),
       latencyMs: config.latencyMs ?? 0,
       genesis,
       genesisPermission: config.genesisPermission ?? NO_PERMISSION,
@@ -829,9 +830,9 @@ export class NativeAccountProvider implements CofferdamProvider {
 
   /**
    * Signs and submits one UserOperation whose callData is `callData` (an
-   * `execute` or `executeBatch`), followed by the builder-code suffix when
-   * `builderCodes` is set (decision 0122). Every op this provider sends goes
-   * through here.
+   * `execute` or `executeBatch`), followed by the builder-code suffix (the
+   * app's codes, then Cofferdam's; decision 0122). Every op this provider
+   * sends goes through here.
    */
   private async sendCallData(call: string, req: NativeBatchOptions): Promise<TransactionReceipt> {
     const callData = withBuilderCodeSuffix(call, this.config.builderCodeSuffix)

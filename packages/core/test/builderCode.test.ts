@@ -6,9 +6,11 @@
 
 import { describe, expect, it } from 'vitest'
 import {
+  COFFERDAM_BUILDER_CODE,
   ERC8021_MARKER,
   InvalidBuilderCodeError,
   builderCodeSuffix,
+  builderCodesWithCofferdam,
   readBuilderCodes,
   withBuilderCodeSuffix,
 } from '../src/index.js'
@@ -55,5 +57,15 @@ describe('withBuilderCodeSuffix and readBuilderCodes', () => {
     expect(readBuilderCodes('0x0102' + '02' + ERC8021_MARKER.slice(2))).toBeNull()
     // A length longer than the data.
     expect(readBuilderCodes('0xff00' + ERC8021_MARKER.slice(2))).toBeNull()
+  })
+})
+
+describe('builderCodesWithCofferdam (decision 0122, question 4)', () => {
+  it("puts Cofferdam's code after the app's codes, once", () => {
+    expect(COFFERDAM_BUILDER_CODE).toMatch(/^bc_[a-z0-9]{8}$/)
+    expect(builderCodesWithCofferdam(undefined)).toEqual([COFFERDAM_BUILDER_CODE])
+    expect(builderCodesWithCofferdam([])).toEqual([COFFERDAM_BUILDER_CODE])
+    expect(builderCodesWithCofferdam(['bc_aaaaaaaa', 'bc_aaaaaaaa'])).toEqual(['bc_aaaaaaaa', COFFERDAM_BUILDER_CODE])
+    expect(builderCodesWithCofferdam([COFFERDAM_BUILDER_CODE, 'bc_aaaaaaaa'])).toEqual([COFFERDAM_BUILDER_CODE, 'bc_aaaaaaaa'])
   })
 })

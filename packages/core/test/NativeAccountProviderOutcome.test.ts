@@ -16,6 +16,8 @@ import {
   L1_LANE_FALLBACK_TIP,
   L1_PVG_ALLOWANCE,
   UserOpRelayError,
+  COFFERDAM_BUILDER_CODE,
+  builderCodeSuffix,
   readBuilderCodes,
   UserOperationFailedError,
   encodeBindCall,
@@ -294,43 +296,52 @@ describe('deploymentCall (the generation move deploys the new account from the o
 })
 
 describe('NativeAccountProvider builderCodes (decision 0122)', () => {
-  const SUFFIX = '62635f62376b33703964610b0080218021802180218021802180218021'
+  const APP = 'bc_b7k3p9da'
+  const stripSuffix = (callData: string, codes: readonly string[]) => {
+    const suffix = builderCodeSuffix(codes).slice(2)
+    expect(callData.endsWith(suffix)).toBe(true)
+    return callData.slice(0, callData.length - suffix.length)
+  }
 
-  it('appends the ERC-8021 suffix to the callData it signs and sends, after the execute call', async () => {
+  it("appends the app's code, then Cofferdam's, to the callData it signs and sends, after the execute call", async () => {
     stubChain({ success: true })
     const sent: PackedUserOperationJson[] = []
     const data = encodeBindCall(ACCOUNT, '0x')
-    await provider(relay(sent), { builderCodes: ['bc_b7k3p9da'] }).sendTransaction({ to: REGISTRY, data })
+    await provider(relay(sent), { builderCodes: [APP] }).sendTransaction({ to: REGISTRY, data })
     const callData = sent[0].callData
-    expect(callData.endsWith(SUFFIX)).toBe(true)
-    expect(readBuilderCodes(callData)).toEqual(['bc_b7k3p9da'])
-    const call = callData.slice(0, callData.length - SUFFIX.length)
-    const exec = new Interface(['function execute(address target, uint256 value, bytes data)']).decodeFunctionData('execute', call)
+    expect(readBuilderCodes(callData)).toEqual([APP, COFFERDAM_BUILDER_CODE])
+    const exec = new Interface(['function execute(address target, uint256 value, bytes data)'])
+      .decodeFunctionData('execute', stripSuffix(callData, [APP, COFFERDAM_BUILDER_CODE]))
     expect(exec[0]).toBe(REGISTRY)
     expect(exec[2]).toBe(data)
   })
 
-  it('appends it to a batch too, and counts it in the l1-fee preVerificationGas', async () => {
+  it("carries Cofferdam's code alone without app codes, and never twice", async () => {
+    stubChain({ success: true })
+    const none: PackedUserOperationJson[] = []
+    const empty: PackedUserOperationJson[] = []
+    const own: PackedUserOperationJson[] = []
+    await provider(relay(none)).sendTransaction({ to: REGISTRY })
+    await provider(relay(empty), { builderCodes: [] }).sendTransaction({ to: REGISTRY })
+    await provider(relay(own), { builderCodes: [COFFERDAM_BUILDER_CODE, COFFERDAM_BUILDER_CODE] }).sendTransaction({ to: REGISTRY })
+    for (const sent of [none, empty, own]) expect(readBuilderCodes(sent[0].callData)).toEqual([COFFERDAM_BUILDER_CODE])
+  })
+
+  it('suffixes a batch the same way, and counts the suffix in the l1-fee preVerificationGas', async () => {
     stubChain({ success: true, l1Fee: 10n ** 12n })
     const plain: PackedUserOperationJson[] = []
     const tagged: PackedUserOperationJson[] = []
     const calls = [{ to: REGISTRY, data: '0x01' }, { to: REGISTRY, data: '0x02' }]
     await provider(relay(plain), { preVerificationGas: 'l1-fee' }).sendBatch(calls)
-    await provider(relay(tagged), { preVerificationGas: 'l1-fee', builderCodes: ['bc_b7k3p9da'] }).sendBatch(calls)
-    expect(tagged[0].callData).toBe(plain[0].callData + SUFFIX)
-    expect(readBuilderCodes(plain[0].callData)).toBeNull()
-    // 29 more bytes in the op, which the bundle's ABI padding rounds up to 32
-    // or a little more as offsets shift: about 450 to 480 calldata gas.
+    await provider(relay(tagged), { preVerificationGas: 'l1-fee', builderCodes: [APP] }).sendBatch(calls)
+    expect(stripSuffix(tagged[0].callData, [APP, COFFERDAM_BUILDER_CODE])).toBe(stripSuffix(plain[0].callData, [COFFERDAM_BUILDER_CODE]))
+    // The app's code adds 12 bytes, which the bundle's ABI padding may round up to 32 or a little more.
     const extra = BigInt(tagged[0].preVerificationGas) - BigInt(plain[0].preVerificationGas)
     expect(extra).toBeGreaterThan(0n)
     expect(extra).toBeLessThanOrEqual(64n * 16n)
   })
 
-  it('sends no suffix without codes, and refuses a code schema 0 cannot carry at construction', async () => {
-    stubChain({ success: true })
-    const sent: PackedUserOperationJson[] = []
-    await provider(relay(sent), { builderCodes: [] }).sendTransaction({ to: REGISTRY })
-    expect(readBuilderCodes(sent[0].callData)).toBeNull()
+  it('refuses an app code schema 0 cannot carry, at construction', () => {
     expect(() => provider(relay([]), { builderCodes: ['bc,x'] })).toThrow(/without commas/)
   })
 })

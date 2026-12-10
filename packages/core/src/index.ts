@@ -65,9 +65,11 @@ export {
   type EstimateL1PreVerificationGasOptions,
 } from './providers/preVerificationGas.js'
 export {
+  COFFERDAM_BUILDER_CODE,
   ERC8021_MARKER,
   InvalidBuilderCodeError,
   builderCodeSuffix,
+  builderCodesWithCofferdam,
   readBuilderCodes,
   withBuilderCodeSuffix,
 } from './attribution/builderCode.js'
