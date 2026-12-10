@@ -110,6 +110,7 @@ import { NO_PERMISSION, PERMISSION_TUPLE, type Permission } from './permission.j
 import { buildInitCode, mayHaveBeenSent, relayUserOperation, UserOpRelayError, type PackedUserOperation } from './userOpRelay.js'
 import { confirmUserOperation, findUserOperation } from './userOpOutcome.js'
 import { estimateL1PreVerificationGas, standInSignature } from './preVerificationGas.js'
+import { builderCodeSuffix, withBuilderCodeSuffix } from '../attribution/builderCode.js'
 import type {
   AuthorityDescriptor,
   AuthorityKind,
@@ -393,6 +394,17 @@ export interface NativeAccountProviderConfig {
   /** How long to wait for a relayed op's receipt before `UserOperationFailedError('unknown')`. Default 120 s. */
   receiptTimeoutMs?: number | undefined
 
+  /**
+   * Base Builder Codes (ERC-8021, workspace decision 0122) appended to every
+   * UserOperation's `callData` as a schema 0 suffix, so Base attributes the op
+   * to the app that sent it. The app's own code from Base Dashboard; an
+   * integrator passes its own, never Cofferdam's. Omitted or empty, no suffix.
+   * The suffix is signed with the op, costs 16 gas a non-zero byte, and the
+   * account and every call it makes ignore it. Throws
+   * `InvalidBuilderCodeError` at construction for a code schema 0 cannot carry.
+   */
+  builderCodes?: readonly string[] | undefined
+
   latencyMs?: number
 }
 
@@ -419,6 +431,8 @@ interface ResolvedConfig {
   defaultGasLimit: bigint
   preVerificationGas: bigint | 'l1-fee'
   receiptTimeoutMs: number | undefined
+  /** The ERC-8021 suffix of `builderCodes`, or null when none is set. */
+  builderCodeSuffix: string | null
   latencyMs: number
   genesis: GenesisAuthorityConfig
   genesisPermission: Permission
@@ -505,6 +519,7 @@ export class NativeAccountProvider implements CofferdamProvider {
       defaultGasLimit: config.defaultGasLimit ?? 20_000_000n,
       preVerificationGas: config.preVerificationGas ?? 0n,
       receiptTimeoutMs: config.receiptTimeoutMs,
+      builderCodeSuffix: config.builderCodes?.length ? builderCodeSuffix(config.builderCodes) : null,
       latencyMs: config.latencyMs ?? 0,
       genesis,
       genesisPermission: config.genesisPermission ?? NO_PERMISSION,
@@ -812,8 +827,14 @@ export class NativeAccountProvider implements CofferdamProvider {
     return this.sendCallData(encodeExecuteBatch(calls), opts)
   }
 
-  /** Signs and submits one UserOperation whose callData is `callData` (an `execute` or `executeBatch`). */
-  private async sendCallData(callData: string, req: NativeBatchOptions): Promise<TransactionReceipt> {
+  /**
+   * Signs and submits one UserOperation whose callData is `callData` (an
+   * `execute` or `executeBatch`), followed by the builder-code suffix when
+   * `builderCodes` is set (decision 0122). Every op this provider sends goes
+   * through here.
+   */
+  private async sendCallData(call: string, req: NativeBatchOptions): Promise<TransactionReceipt> {
+    const callData = withBuilderCodeSuffix(call, this.config.builderCodeSuffix)
     const accountAddress = await this.getAccountAddress()
     const deployed = await this.isDeployed()
     const viaRelayer = Boolean(this.config.relayerUrl)

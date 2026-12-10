@@ -16,6 +16,7 @@ import {
   L1_LANE_FALLBACK_TIP,
   L1_PVG_ALLOWANCE,
   UserOpRelayError,
+  readBuilderCodes,
   UserOperationFailedError,
   encodeBindCall,
   identityRevertName,
@@ -101,7 +102,10 @@ function stubChain(opts: {
   return { hashed }
 }
 
-function provider(fetchImpl: typeof fetch, extra: { preVerificationGas?: bigint | 'l1-fee'; receiptTimeoutMs?: number } = {}) {
+function provider(
+  fetchImpl: typeof fetch,
+  extra: { preVerificationGas?: bigint | 'l1-fee'; receiptTimeoutMs?: number; builderCodes?: readonly string[] } = {},
+) {
   return new NativeAccountProvider({
     scope: 'test',
     rpcUrl: 'http://127.0.0.1:1',
@@ -286,5 +290,47 @@ describe('deploymentCall (the generation move deploys the new account from the o
     expect(String(module).toLowerCase()).toBe('0x' + '0e'.repeat(20))
     expect(coder.decode(['uint256', 'uint256'], config as string)).toHaveLength(2)
     expect(salt).toMatch(/^0x[0-9a-f]{64}$/)
+  })
+})
+
+describe('NativeAccountProvider builderCodes (decision 0122)', () => {
+  const SUFFIX = '62635f62376b33703964610b0080218021802180218021802180218021'
+
+  it('appends the ERC-8021 suffix to the callData it signs and sends, after the execute call', async () => {
+    stubChain({ success: true })
+    const sent: PackedUserOperationJson[] = []
+    const data = encodeBindCall(ACCOUNT, '0x')
+    await provider(relay(sent), { builderCodes: ['bc_b7k3p9da'] }).sendTransaction({ to: REGISTRY, data })
+    const callData = sent[0].callData
+    expect(callData.endsWith(SUFFIX)).toBe(true)
+    expect(readBuilderCodes(callData)).toEqual(['bc_b7k3p9da'])
+    const call = callData.slice(0, callData.length - SUFFIX.length)
+    const exec = new Interface(['function execute(address target, uint256 value, bytes data)']).decodeFunctionData('execute', call)
+    expect(exec[0]).toBe(REGISTRY)
+    expect(exec[2]).toBe(data)
+  })
+
+  it('appends it to a batch too, and counts it in the l1-fee preVerificationGas', async () => {
+    stubChain({ success: true, l1Fee: 10n ** 12n })
+    const plain: PackedUserOperationJson[] = []
+    const tagged: PackedUserOperationJson[] = []
+    const calls = [{ to: REGISTRY, data: '0x01' }, { to: REGISTRY, data: '0x02' }]
+    await provider(relay(plain), { preVerificationGas: 'l1-fee' }).sendBatch(calls)
+    await provider(relay(tagged), { preVerificationGas: 'l1-fee', builderCodes: ['bc_b7k3p9da'] }).sendBatch(calls)
+    expect(tagged[0].callData).toBe(plain[0].callData + SUFFIX)
+    expect(readBuilderCodes(plain[0].callData)).toBeNull()
+    // 29 more bytes in the op, which the bundle's ABI padding rounds up to 32
+    // or a little more as offsets shift: about 450 to 480 calldata gas.
+    const extra = BigInt(tagged[0].preVerificationGas) - BigInt(plain[0].preVerificationGas)
+    expect(extra).toBeGreaterThan(0n)
+    expect(extra).toBeLessThanOrEqual(64n * 16n)
+  })
+
+  it('sends no suffix without codes, and refuses a code schema 0 cannot carry at construction', async () => {
+    stubChain({ success: true })
+    const sent: PackedUserOperationJson[] = []
+    await provider(relay(sent), { builderCodes: [] }).sendTransaction({ to: REGISTRY })
+    expect(readBuilderCodes(sent[0].callData)).toBeNull()
+    expect(() => provider(relay([]), { builderCodes: ['bc,x'] })).toThrow(/without commas/)
   })
 })
