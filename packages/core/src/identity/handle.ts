@@ -192,7 +192,7 @@ export const HANDLE_ANCHOR_TYPES = Object.freeze({
 // key and lists what they cover; the fields are this build's.
 
 /**
- * The registry's handle-scoped requests (0086 rules 4 to 7), signed by the
+ * The registry's handle-scoped requests (0086 rules 4 to 7 and 9), signed by the
  * handle key:
  * - `RegistryClaim`: `POST /v1/handles/claim`, by the claiming key;
  * - `SetDiscoverable`: "Let people find me" on or off, with the Tier 1 inbox
@@ -200,7 +200,14 @@ export const HANDLE_ANCHOR_TYPES = Object.freeze({
  * - `RenameHandle`: by the old key, naming the new label and the next epoch's keys;
  * - `ReleaseHandle`: give the label up;
  * - `RegisterAddress`: the `addresses` route (named `self` until 2026-11-19), an address the user's phone derived
- *   or found by a scan, with R, h and the meta-address it derives from.
+ *   or found by a scan, with R, h and the meta-address it derives from;
+ * - `RequestVerified`: `POST /v1/handles/:label/verified`, the owner's request
+ *   for rule 9's Verified statement (decision 0087 question 20, ruled
+ *   2026-12-11). The plane recovers the signer against the anchor's current
+ *   `owner` and `serial`, read at signing, so only a phone holding the
+ *   current handle key gets a statement, and a rotated key or a fresh claim
+ *   gets none. Same fields as `ReleaseHandle`, under its own name, so
+ *   neither signature ever passes as the other.
  */
 export const HANDLE_REGISTRY_TYPES = Object.freeze({
   RegistryClaim: [
@@ -240,6 +247,7 @@ export const HANDLE_REGISTRY_TYPES = Object.freeze({
     f('nonce', 'bytes32'),
     f('expiresAt', 'uint64'),
   ],
+  RequestVerified: [f('handleId', 'bytes32'), f('serial', 'uint64'), f('nonce', 'bytes32'), f('expiresAt', 'uint64')],
 } satisfies Record<string, TypedDataField[]>)
 
 /** A primary type of the anchor. */

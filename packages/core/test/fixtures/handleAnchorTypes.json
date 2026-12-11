@@ -673,6 +673,28 @@
               "type": "uint64"
             }
           ]
+        },
+        "RequestVerified": {
+          "typeString": "RequestVerified(bytes32 handleId,uint64 serial,bytes32 nonce,uint64 expiresAt)",
+          "typeHash": "0x69153aae3525260b3d6baade9fe6ec0b6e5eb7158febba5b33358576f38246d9",
+          "fields": [
+            {
+              "name": "handleId",
+              "type": "bytes32"
+            },
+            {
+              "name": "serial",
+              "type": "uint64"
+            },
+            {
+              "name": "nonce",
+              "type": "bytes32"
+            },
+            {
+              "name": "expiresAt",
+              "type": "uint64"
+            }
+          ]
         }
       }
     },
@@ -1134,6 +1156,21 @@
       "structHash": "0x5c00177e374ca8a523a2811fff81e6621ecd3dbae8929aa29ec8bc9d01bde5d9",
       "digest": "0xdc988193314a4a911b6025785ea73bec6dc38de8657111224500f4698301dc07",
       "signature": "0x4077b2ef4eccab7227d56783d33516d107bbf2be2e308354ff257ace01183f5034d1ecb325c77e57fa3d99182da4338d41ac67370f11a848893d40332e9a21081b"
+    },
+    {
+      "domain": "registry",
+      "primaryType": "RequestVerified",
+      "signer": "owner",
+      "signerAddress": "0x753B6549a04c7567C80500aCBF6B01555f005Aec",
+      "message": {
+        "handleId": "0x5e86daf1c99f36f82a65adaa1402b04e43da13e329aae43aa512537dc783267c",
+        "serial": 1,
+        "nonce": "0x52a263dc9f48b5185db68336bf48af06128f122e87c73dfbf4d8acdb74fce5ca",
+        "expiresAt": 1900000000
+      },
+      "structHash": "0x3656f91800ce76811a64b673af88f96400bd0ec3b0b2f7c4ce631d965c565b26",
+      "digest": "0xc7581c3494d9bcd225bdcbdf98bc78495e762362199d2929e3a24bf81d4a8758",
+      "signature": "0x6ba9ea7561b1f0f024a5a5d4f3160ec180a20a7f9c0a0b24caadef1c8e16ecd01c264f7d6aa97e261ae42a10dac55a0e381233e2dd71477ccbaf3d39c80043be1c"
     }
   ],
   "stealth": {

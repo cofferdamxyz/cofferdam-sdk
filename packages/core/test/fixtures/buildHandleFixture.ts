@@ -135,6 +135,7 @@ export function buildHandleFixture(): Record<string, unknown> {
         expiresAt,
       },
     ],
+    ['RequestVerified', 'owner', { handleId: ana, serial: 1, nonce: reqNonce, expiresAt }],
   ]
   const sign = (domainName: 'anchor' | 'registry', d: TypedDataDomain, [primaryType, who, message]: [HandlePrimaryType, keyof typeof keys, Record<string, unknown>]) => {
     const pk = Uint8Array.from(Buffer.from(keys[who].privateKey.slice(2), 'hex'))
