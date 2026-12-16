@@ -96,11 +96,29 @@ export class UserOperationFailedError extends Error {
   }
 }
 
-/** Blocks searched before the receipt for an op the plane may have sent in an earlier transaction; public Base nodes cap `eth_getLogs` at about 200 blocks. */
-export const USER_OPERATION_LOOKBACK_BLOCKS = 200
-
 /** How long to wait for the receipt of a relayed op before answering `unknown`. */
 export const USER_OPERATION_RECEIPT_TIMEOUT_MS = 120_000
+
+// Denim on both Base networks (decision 0139). A page limit is not a duration.
+const BASE_BLOCK_MS = 200
+const LOG_PAGE_BLOCKS = 200
+/** Preceding blocks in the default recovery window, excluding the anchor block. */
+export const USER_OPERATION_LOOKBACK_BLOCKS = Math.ceil(USER_OPERATION_RECEIPT_TIMEOUT_MS / BASE_BLOCK_MS)
+
+async function findEvent(
+  { provider, entryPoint, userOpHash }: Pick<ConfirmUserOperationOptions, 'entryPoint' | 'userOpHash'> & { provider: Pick<Provider, 'getLogs'> },
+  floor: number,
+  head: number,
+): Promise<Log | undefined> {
+  if (!Number.isSafeInteger(floor) || floor < 0 || floor > head) throw new RangeError('invalid recovery range')
+  for (let toBlock = head; toBlock >= floor; toBlock -= LOG_PAGE_BLOCKS) {
+    const fromBlock = Math.max(floor, toBlock - LOG_PAGE_BLOCKS + 1)
+    const logs = await provider.getLogs({ address: entryPoint, topics: [USER_OPERATION_EVENT_TOPIC, userOpHash], fromBlock, toBlock })
+    const event = logs.find((log) => !log.removed)
+    if (event) return event
+  }
+  return undefined
+}
 
 export interface ConfirmUserOperationOptions {
   provider: Pick<Provider, 'waitForTransaction' | 'getTransactionReceipt' | 'getLogs'>
@@ -139,13 +157,12 @@ export async function confirmUserOperation(opts: ConfirmUserOperationOptions): P
   // blocks before, where an earlier send of the same op may have landed.
   const toBlock = receipt.blockNumber
   const fromBlock = Math.max(0, toBlock - (opts.lookbackBlocks ?? USER_OPERATION_LOOKBACK_BLOCKS))
-  let found: Log[]
+  let event: Log | undefined
   try {
-    found = await provider.getLogs({ address: entryPoint, topics: [USER_OPERATION_EVENT_TOPIC, userOpHash], fromBlock, toBlock })
+    event = await findEvent(opts, fromBlock, toBlock)
   } catch {
     throw new UserOperationFailedError('unknown', userOpHash, txHash)
   }
-  const event = found.find((l) => !l.removed)
   if (!event) throw new UserOperationFailedError('not_executed', userOpHash, txHash)
   let earlier: TransactionReceipt | null
   try {
@@ -171,7 +188,7 @@ export interface FindUserOperationOptions {
   lookbackBlocks?: number | undefined
   /** How long to keep looking: a send the node took is mined seconds later. Defaults to the receipt wait. */
   timeoutMs?: number | undefined
-  /** Between looks; 2 s by default (Base's block time). */
+  /** Polling budget (default 2 s), independent of Base's 200 ms block time. */
   pollIntervalMs?: number | undefined
 }
 
@@ -190,12 +207,18 @@ export async function findUserOperation(opts: FindUserOperationOptions): Promise
   const deadline = Date.now() + (opts.timeoutMs ?? USER_OPERATION_RECEIPT_TIMEOUT_MS)
   const interval = opts.pollIntervalMs ?? 2_000
   let event: Log | undefined
+  let retryFloor: number | undefined
+  let scannedThrough: number | undefined
   for (;;) {
     try {
       const toBlock = await provider.getBlockNumber()
-      const fromBlock = Math.max(0, toBlock - (opts.lookbackBlocks ?? USER_OPERATION_LOOKBACK_BLOCKS))
-      const found = await provider.getLogs({ address: entryPoint, topics: [USER_OPERATION_EVENT_TOPIC, userOpHash], fromBlock, toBlock })
-      event = found.find((l) => !l.removed)
+      const floor = Math.max(0, toBlock - (opts.lookbackBlocks ?? USER_OPERATION_LOOKBACK_BLOCKS))
+      // Recheck the newest page for delayed logs. Never advance past a failed page.
+      const overlap = scannedThrough === undefined || scannedThrough > toBlock ? floor : Math.max(floor, Math.min(scannedThrough + 1, toBlock - LOG_PAGE_BLOCKS + 1))
+      retryFloor = Math.min(retryFloor ?? overlap, overlap)
+      event = await findEvent(opts, retryFloor, toBlock)
+      scannedThrough = toBlock
+      retryFloor = undefined
     } catch {
       // A failed read is looked at again until the deadline.
     }

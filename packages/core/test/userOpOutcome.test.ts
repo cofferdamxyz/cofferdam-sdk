@@ -8,6 +8,7 @@ import {
   ENTRY_POINT_EVENTS_ABI,
   UserOperationFailedError,
   confirmUserOperation,
+  findUserOperation,
   identityRevertName,
   userOperationOutcome,
   type ConfirmUserOperationOptions,
@@ -24,6 +25,9 @@ const REGISTRY = new Interface(COFFERDAM_IDENTITY_REGISTRY_ABI as unknown as str
 const WRONG_DIGEST = REGISTRY.encodeErrorResult('WrongBoundDigest', [])
 
 type L = Pick<Log, 'address' | 'topics' | 'data'>
+type EventLog = L & Pick<Log, 'transactionHash' | 'removed'>
+type BlockRange = { fromBlock: number; toBlock: number }
+type LogsFilter = Parameters<ConfirmUserOperationOptions['provider']['getLogs']>[0]
 
 function opEvent(hash: string, success: boolean, address = EP): L {
   const { topics, data } = EVENTS.encodeEventLog('UserOperationEvent', [hash, SENDER, '0x' + '00'.repeat(20), 0n, success, 1n, 1n])
@@ -67,24 +71,36 @@ function receipt(hash: string, status: number, logs: L[], blockNumber = 1_000): 
 
 function fakeChain(opts: {
   wait?: TransactionReceipt | null | Error
-  logs?: Log[]
+  head?: () => number
+  logs?: EventLog[] | ((range: BlockRange) => EventLog[])
   receipts?: Record<string, TransactionReceipt>
-}): ConfirmUserOperationOptions['provider'] & { getLogsCalls: unknown[] } {
-  const getLogsCalls: unknown[] = []
+}) {
+  const getLogsCalls: (LogsFilter & BlockRange)[] = []
   return {
     getLogsCalls,
+    get logRanges() {
+      return getLogsCalls.map(({ fromBlock, toBlock }) => [fromBlock, toBlock])
+    },
     async waitForTransaction() {
       if (opts.wait instanceof Error) throw opts.wait
       return opts.wait ?? null
     },
-    async getLogs(filter: unknown) {
-      getLogsCalls.push(filter)
-      return opts.logs ?? []
+    async getBlockNumber() {
+      return opts.head?.() ?? 1_000
+    },
+    async getLogs(filter: LogsFilter): Promise<Log[]> {
+      if (!('fromBlock' in filter) || typeof filter.fromBlock !== 'number' || typeof filter.toBlock !== 'number') {
+        throw new Error('expected numeric block bounds')
+      }
+      const range = { fromBlock: filter.fromBlock, toBlock: filter.toBlock }
+      getLogsCalls.push({ ...filter, ...range })
+      const logs = typeof opts.logs === 'function' ? opts.logs(range) : opts.logs ?? []
+      return logs as Log[]
     },
     async getTransactionReceipt(hash: string) {
       return opts.receipts?.[hash] ?? null
     },
-  } as unknown as ConfirmUserOperationOptions['provider'] & { getLogsCalls: unknown[] }
+  }
 }
 
 const base = { entryPoint: EP, userOpHash: OP, txHash: TX }
@@ -112,16 +128,49 @@ describe('confirmUserOperation', () => {
 
   it('finds the op in an earlier transaction when handleOps reverted (the plane resent it)', async () => {
     const earlier = receipt(EARLIER_TX, 1, [opEvent(OP, true)], 995)
-    const found = { ...opEvent(OP, true), transactionHash: EARLIER_TX, removed: false } as unknown as Log
+    const found = { ...opEvent(OP, true), transactionHash: EARLIER_TX, removed: false }
     const chain = fakeChain({ wait: receipt(TX, 0, []), logs: [found], receipts: { [EARLIER_TX]: earlier } })
     await expect(confirmUserOperation({ ...base, provider: chain })).resolves.toBe(earlier)
-    expect(chain.getLogsCalls[0]).toMatchObject({ address: EP, fromBlock: 800, toBlock: 1_000 })
-    expect((chain.getLogsCalls[0] as { topics: string[] }).topics[1]).toBe(OP)
+    expect(chain.getLogsCalls[0]).toMatchObject({ address: EP, fromBlock: 801, toBlock: 1_000, topics: [expect.any(String), OP] })
+  })
+
+  it('scans newest first through the inclusive recovery floor, ignoring removed logs', async () => {
+    const earlier = receipt(EARLIER_TX, 1, [opEvent(OP, true)], 400)
+    const found = { ...opEvent(OP, true), transactionHash: EARLIER_TX, removed: false }
+    const removed = { ...found, transactionHash: TX, removed: true }
+    const chain = fakeChain({
+      wait: receipt(TX, 0, []),
+      logs: ({ fromBlock, toBlock }) => {
+        if (fromBlock <= 995 && toBlock >= 995) return [removed]
+        return fromBlock <= 400 && toBlock >= 400 ? [found] : []
+      },
+      receipts: { [EARLIER_TX]: earlier },
+    })
+    await expect(confirmUserOperation({ ...base, provider: chain })).resolves.toBe(earlier)
+    expect(chain.logRanges).toEqual([[801, 1_000], [601, 800], [401, 600], [400, 400]])
+  })
+
+  it('throws unknown when a later log page cannot be read', async () => {
+    const chain = fakeChain({
+      wait: receipt(TX, 0, []),
+      logs: ({ toBlock }) => {
+        if (toBlock === 800) throw new Error('log read failed')
+        return []
+      },
+    })
+    await expect(confirmUserOperation({ ...base, provider: chain })).rejects.toMatchObject({ reason: 'unknown' })
+    expect(chain.logRanges).toEqual([[801, 1_000], [601, 800]])
+  })
+
+  it('searches only the receipt block when the lookback is zero', async () => {
+    const chain = fakeChain({ wait: receipt(TX, 0, []) })
+    await expect(confirmUserOperation({ ...base, provider: chain, lookbackBlocks: 0 })).rejects.toMatchObject({ reason: 'not_executed' })
+    expect(chain.logRanges).toEqual([[1_000, 1_000]])
   })
 
   it('throws reverted when the earlier transaction ran the op and it reverted', async () => {
     const earlier = receipt(EARLIER_TX, 1, [revertEvent(OP, WRONG_DIGEST), opEvent(OP, false)], 995)
-    const found = { ...opEvent(OP, false), transactionHash: EARLIER_TX, removed: false } as unknown as Log
+    const found = { ...opEvent(OP, false), transactionHash: EARLIER_TX, removed: false }
     const chain = fakeChain({ wait: receipt(TX, 0, []), logs: [found], receipts: { [EARLIER_TX]: earlier } })
     await expect(confirmUserOperation({ ...base, provider: chain })).rejects.toMatchObject({ reason: 'reverted', txHash: EARLIER_TX })
   })
@@ -139,9 +188,36 @@ describe('confirmUserOperation', () => {
 })
 
 describe('findUserOperation', () => {
+  it('retries an incomplete scan without dropping its recovery floor when the head advances', async () => {
+    const earlier = receipt(EARLIER_TX, 1, [opEvent(OP, true)], 400)
+    const found = { ...opEvent(OP, true), transactionHash: EARLIER_TX, removed: false }
+    let polls = 0
+    const chain = fakeChain({
+      head: () => (++polls === 1 ? 1_000 : 1_010),
+      logs: ({ fromBlock, toBlock }) => {
+        if (toBlock === 800) throw new Error('log read failed')
+        return fromBlock <= 400 && toBlock >= 400 ? [found] : []
+      },
+      receipts: { [EARLIER_TX]: earlier },
+    })
+    await expect(findUserOperation({ ...base, provider: chain, timeoutMs: 1_000, pollIntervalMs: 1 })).resolves.toBe(earlier)
+    expect(chain.logRanges).toEqual([[801, 1_000], [601, 800], [811, 1_010], [611, 810], [411, 610], [400, 410]])
+  })
+
+  it('only rechecks the newest page after completing an empty scan', async () => {
+    const landed = receipt(TX, 1, [opEvent(OP, true)], 1_005)
+    const found = { ...opEvent(OP, true), transactionHash: TX, removed: false }
+    let polls = 0
+    const chain = fakeChain({
+      head: () => (++polls === 1 ? 1_000 : 1_010),
+      logs: ({ fromBlock, toBlock }) => fromBlock <= 1_005 && toBlock >= 1_005 ? [found] : [],
+      receipts: { [TX]: landed },
+    })
+    await expect(findUserOperation({ ...base, provider: chain, timeoutMs: 1_000, pollIntervalMs: 1 })).resolves.toBe(landed)
+    expect(chain.logRanges).toEqual([[801, 1_000], [601, 800], [401, 600], [400, 400], [811, 1_010]])
+  })
+
   it('looks again until the op is mined, then returns its receipt', async () => {
-    const { findUserOperation, ENTRY_POINT_EVENTS_ABI } = await import('../src/index.js')
-    const { Interface } = await import('ethers')
     const events = new Interface(ENTRY_POINT_EVENTS_ABI as unknown as string[])
     const ep = '0x0000000071727De22E5E9d8BAf0edAc6f37da032'
     const hash = '0x' + 'ab'.repeat(32)
