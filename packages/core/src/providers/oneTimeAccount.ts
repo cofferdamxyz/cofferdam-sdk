@@ -57,6 +57,99 @@ export interface OneTimeAccountCall {
   data: string
 }
 
+/** One one-time address and its available token balance, as input to `selectOneTimeSources`. */
+export interface OneTimeBalanceSource {
+  account: string
+  balance: bigint
+}
+
+/** One selected source and the exact amount to spend from it. */
+export interface OneTimeSourceSplit {
+  account: string
+  amount: bigint
+}
+
+/** A pure coin-selection plan across one-time addresses (workspace decision 0059 rule 4). */
+export interface OneTimeSourcePlan {
+  splits: OneTimeSourceSplit[]
+  total: bigint
+  /** True when more than one one-time address is combined (warn the user before confirming). */
+  linksAddresses: boolean
+}
+
+/**
+ * Pure coin-selection planner across one-time accounts (workspace decision 0059 rule 4):
+ *   1. Prefer a single address that covers `targetAmount` (smallest sufficient balance;
+ *      an exact match wins immediately, `linksAddresses: false`).
+ *   2. Otherwise, check for an exact two-address sum (minimum inputs, zero leftover dust).
+ *   3. Otherwise, take largest balances first for the fewest linked inputs, spending
+ *      a partial amount from the last selected address (`linksAddresses: true`).
+ *
+ * Returns `null` when total available balance is less than `targetAmount`.
+ */
+export function selectOneTimeSources(
+  sources: readonly OneTimeBalanceSource[],
+  targetAmount: bigint,
+): OneTimeSourcePlan | null {
+  if (targetAmount <= 0n) {
+    throw new Error('[cofferdam-sdk] targetAmount must be positive')
+  }
+  const positive: OneTimeBalanceSource[] = []
+  for (const s of sources) {
+    if (s.balance < 0n) throw new Error('[cofferdam-sdk] source balance cannot be negative')
+    if (s.balance > 0n) positive.push({ account: getAddress(s.account), balance: s.balance })
+  }
+  if (positive.length === 0) return null
+
+  // 1. Single-address preference: smallest balance >= targetAmount (exact match wins first).
+  let bestSingle: OneTimeBalanceSource | null = null
+  for (const s of positive) {
+    if (s.balance >= targetAmount && (bestSingle === null || s.balance < bestSingle.balance)) {
+      bestSingle = s
+    }
+  }
+  if (bestSingle) {
+    return {
+      splits: [{ account: bestSingle.account, amount: targetAmount }],
+      total: targetAmount,
+      linksAddresses: false,
+    }
+  }
+
+  // 2. Exact two-address sum (fewest possible inputs since no single address covers targetAmount).
+  for (let i = 0; i < positive.length; i++) {
+    for (let j = i + 1; j < positive.length; j++) {
+      if (positive[i]!.balance + positive[j]!.balance === targetAmount) {
+        return {
+          splits: [
+            { account: positive[i]!.account, amount: positive[i]!.balance },
+            { account: positive[j]!.account, amount: positive[j]!.balance },
+          ],
+          total: targetAmount,
+          linksAddresses: true,
+        }
+      }
+    }
+  }
+
+  // 3. Minimal-input fallback: largest-first with a partial spend on the final address.
+  const desc = [...positive].sort((a, b) => (b.balance > a.balance ? 1 : b.balance < a.balance ? -1 : 0))
+  const splits: OneTimeSourceSplit[] = []
+  let remaining = targetAmount
+  for (const s of desc) {
+    const take = s.balance >= remaining ? remaining : s.balance
+    splits.push({ account: s.account, amount: take })
+    remaining -= take
+    if (remaining === 0n) break
+  }
+  if (remaining > 0n) return null
+  return {
+    splits,
+    total: targetAmount,
+    linksAddresses: splits.length > 1,
+  }
+}
+
 /** Gas and fee overrides for a one-time account UserOperation. */
 export interface OneTimeAccountGasConfig {
   verificationGasLimit?: bigint | undefined

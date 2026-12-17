@@ -9,7 +9,9 @@ import {
   encodeOneTimeAccountExecute,
   encodeOneTimeAccountExecuteBatch,
   oneTimeAccountAddress,
+  relayUserOperations,
   secp256k1Address,
+  selectOneTimeSources,
   signOneTimeERC1271,
   signOneTimeUserOp,
   spendFromOneTimeAccount,
@@ -165,5 +167,123 @@ describe('CofferdamOneTimeAccount helpers', () => {
       needsDeploy: true,
     })
     expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('selectOneTimeSources', () => {
+  const A = '0x00000000000000000000000000000000000000A1'
+  const B = '0x00000000000000000000000000000000000000B2'
+  const C = '0x00000000000000000000000000000000000000C3'
+
+  it('prefers a single address (smallest sufficient balance, exact match wins) with linksAddresses: false', () => {
+    const sources = [
+      { account: A, balance: 100_000_000n },
+      { account: B, balance: 50_000_000n },
+      { account: C, balance: 0n },
+    ]
+    expect(selectOneTimeSources(sources, 50_000_000n)).toEqual({
+      splits: [{ account: getAddress(B), amount: 50_000_000n }],
+      total: 50_000_000n,
+      linksAddresses: false,
+    })
+    expect(selectOneTimeSources(sources, 40_000_000n)).toEqual({
+      splits: [{ account: getAddress(B), amount: 40_000_000n }],
+      total: 40_000_000n,
+      linksAddresses: false,
+    })
+  })
+
+  it('splits 75 USDC across two 50 USDC accounts as 50 + 25 with linksAddresses: true', () => {
+    const plan = selectOneTimeSources(
+      [
+        { account: A, balance: 50_000_000n },
+        { account: B, balance: 50_000_000n },
+      ],
+      75_000_000n,
+    )
+    expect(plan).toEqual({
+      splits: [
+        { account: getAddress(A), amount: 50_000_000n },
+        { account: getAddress(B), amount: 25_000_000n },
+      ],
+      total: 75_000_000n,
+      linksAddresses: true,
+    })
+  })
+
+  it('prefers an exact two-address sum when no single address suffices', () => {
+    const plan = selectOneTimeSources(
+      [
+        { account: A, balance: 40_000_000n },
+        { account: B, balance: 35_000_000n },
+        { account: C, balance: 60_000_000n },
+      ],
+      75_000_000n,
+    )
+    expect(plan).toEqual({
+      splits: [
+        { account: getAddress(A), amount: 40_000_000n },
+        { account: getAddress(B), amount: 35_000_000n },
+      ],
+      total: 75_000_000n,
+      linksAddresses: true,
+    })
+  })
+
+  it('minimizes input count (largest-first) when 3+ addresses are needed and returns null when short', () => {
+    const plan = selectOneTimeSources(
+      [
+        { account: A, balance: 10_000_000n },
+        { account: B, balance: 40_000_000n },
+        { account: C, balance: 35_000_000n },
+      ],
+      80_000_000n,
+    )
+    expect(plan).toEqual({
+      splits: [
+        { account: getAddress(B), amount: 40_000_000n },
+        { account: getAddress(C), amount: 35_000_000n },
+        { account: getAddress(A), amount: 5_000_000n },
+      ],
+      total: 80_000_000n,
+      linksAddresses: true,
+    })
+    expect(selectOneTimeSources([{ account: A, balance: 50_000_000n }], 75_000_000n)).toBeNull()
+    expect(() => selectOneTimeSources([{ account: A, balance: 50n }], 0n)).toThrow(/positive/)
+  })
+})
+
+describe('relayUserOperations', () => {
+  it('posts userOps[] to /v1/aa/user-operation for multi-op atomic bundles', async () => {
+    const txHash = '0x' + 'ef'.repeat(32)
+    let postedBody: Record<string, unknown> | null = null
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      postedBody = JSON.parse(String(init?.body)) as Record<string, unknown>
+      return new Response(JSON.stringify({ ok: true, txHash, receipt: 'success' }), {
+        status: 202,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as unknown as typeof fetch
+
+    const op = {
+      sender: TARGET,
+      nonce: 0n,
+      initCode: '0x',
+      callData: '0x1234',
+      accountGasLimits: '0x' + '00'.repeat(32),
+      preVerificationGas: 100_000n,
+      gasFees: '0x' + '00'.repeat(32),
+      paymasterAndData: '0x',
+      signature: '0x00',
+    }
+    const res = await relayUserOperations({
+      relayerUrl: 'https://api.example.test',
+      entryPoint: ENTRY_POINT,
+      userOps: [op, { ...op, nonce: 1n }],
+      fetchImpl,
+    })
+    expect(res).toEqual({ txHash, receipt: 'success' })
+    expect(Array.isArray(postedBody?.userOps)).toBe(true)
+    expect((postedBody?.userOps as unknown[]).length).toBe(2)
   })
 })

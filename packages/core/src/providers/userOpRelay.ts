@@ -191,3 +191,62 @@ export async function relayUserOperation(opts: RelayUserOperationOptions): Promi
   const receipt = body.receipt === 'success' || body.receipt === 'pending' || body.receipt === 'unknown' ? body.receipt : null
   return { txHash: body.txHash, receipt }
 }
+
+export interface RelayUserOperationsOptions {
+  /** Plane base URL, e.g. `https://cofferdam-api.example.workers.dev`. */
+  relayerUrl: string
+  /** Ordered ops to execute atomically in one `EntryPoint.handleOps` call (e.g. `A -> F`, `B -> F`, `F -> target`). */
+  userOps: readonly PackedUserOperation[]
+  /** EntryPoint every op in the bundle was hashed against; the plane refuses any other. */
+  entryPoint: string
+  /** Optional chain id (Base Sepolia when omitted). */
+  chainId?: number | undefined
+  fetchImpl?: typeof fetch | undefined
+}
+
+/**
+ * POST a bundle of signed ops to `POST /v1/aa/user-operation` so the plane
+ * submits them atomically in a single `EntryPoint.handleOps` transaction.
+ */
+export async function relayUserOperations(opts: RelayUserOperationsOptions): Promise<RelayUserOperationResult> {
+  if (opts.userOps.length === 0) {
+    throw new Error('[cofferdam-sdk] relayUserOperations requires at least one userOp')
+  }
+  if (opts.userOps.length === 1) {
+    return relayUserOperation({
+      relayerUrl: opts.relayerUrl,
+      userOp: opts.userOps[0]!,
+      entryPoint: opts.entryPoint,
+      chainId: opts.chainId,
+      fetchImpl: opts.fetchImpl,
+    })
+  }
+  const fetchImpl = opts.fetchImpl ?? fetch
+  const url = opts.relayerUrl.replace(/\/+$/, '') + USER_OPERATION_PATH
+  const res = await fetchImpl(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      entryPoint: opts.entryPoint,
+      ...(opts.chainId !== undefined ? { chainId: opts.chainId } : {}),
+      userOps: opts.userOps.map(serializeUserOperation),
+    }),
+  })
+  const body = (await res.json().catch(() => ({}))) as {
+    ok?: boolean
+    txHash?: string
+    error?: string
+    message?: string
+    receipt?: string
+  }
+  if (!res.ok || !body.ok || !body.txHash) {
+    throw new UserOpRelayError(
+      body.error ?? `http_${res.status}`,
+      body.message ?? `relayer answered ${res.status}`,
+      res.status,
+      typeof body.txHash === 'string' ? body.txHash : null,
+    )
+  }
+  const receipt = body.receipt === 'success' || body.receipt === 'pending' || body.receipt === 'unknown' ? body.receipt : null
+  return { txHash: body.txHash, receipt }
+}
