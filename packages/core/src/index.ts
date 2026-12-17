@@ -303,6 +303,27 @@ export {
   type StealthAnnouncement,
   type StealthMatch,
 } from './identity/stealth.js'
+export {
+  ONE_TIME_SIG_KIND_SIGNER,
+  ONE_TIME_SIG_KIND_DELEGATE,
+  ONE_TIME_FACTORY_ABI,
+  ONE_TIME_ACCOUNT_ABI,
+  buildOneTimeAccountInitCode,
+  encodeOneTimeAccountExecute,
+  encodeOneTimeAccountExecuteBatch,
+  encodeOneTimeAccountSetDelegate,
+  encodeOneTimeAccountRevokeDelegate,
+  signOneTimeUserOp,
+  signOneTimeERC1271,
+  buildOneTimeAccountUserOp,
+  spendFromOneTimeAccount,
+  type OneTimeAccountCall,
+  type OneTimeAccountGasConfig,
+  type BuildOneTimeUserOpOptions,
+  type BuiltOneTimeUserOp,
+  type SpendFromOneTimeAccountOptions,
+  type SpendFromOneTimeAccountResult,
+} from './providers/oneTimeAccount.js'
 // The ramp-link statement (workspace decision 0100 rule 5): proposed, not frozen
 export {
   checkRampLink,
