@@ -303,6 +303,7 @@ export {
   type OneTimeAccountFactory,
   type GeneratedStealthAddress,
   type StealthAnnouncement,
+  type StealthAddressKind,
   type StealthMatch,
 } from './identity/stealth.js'
 export {

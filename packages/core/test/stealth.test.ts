@@ -91,10 +91,14 @@ describe('ERC-5564 scheme 1', () => {
     const g = generateStealthAddress(meta, F)
     const keys = { viewingPrivateKey: vBytes, spendingPublicKey: meta.slice(0, 33), factory: F }
     const hit = scanAnnouncement({ stealthAddress: g.account.toLowerCase(), ephemeralPublicKey: g.ephemeralPublicKey, viewTag: g.viewTag }, keys)
+    expect(hit?.kind).toBe('account')
     expect(hit?.account).toBe(g.account)
     expect(hit?.signer).toBe(g.signer)
-    // the signer is not what announcements name
-    expect(scanAnnouncement({ stealthAddress: g.signer, ephemeralPublicKey: g.ephemeralPublicKey, viewTag: g.viewTag }, keys)).toBeNull()
+    // standard ERC-5564 scheme 1 external wallet pays `signer` (the EOA) directly: matched as kind='eoa'
+    const eoaHit = scanAnnouncement({ stealthAddress: g.signer, ephemeralPublicKey: g.ephemeralPublicKey, viewTag: g.viewTag }, keys)
+    expect(eoaHit?.kind).toBe('eoa')
+    expect(eoaHit?.account).toBe(g.signer)
+    expect(eoaHit?.signer).toBe(g.signer)
     // a wrong view tag is dropped before any further work
     expect(scanAnnouncement({ stealthAddress: g.account, ephemeralPublicKey: g.ephemeralPublicKey, viewTag: (g.viewTag + 1) % 256 }, keys)).toBeNull()
     // someone else's payment
@@ -112,7 +116,9 @@ describe('ERC-5564 scheme 1', () => {
     const ok = { account: g.account, metaAddress: meta, sharedSecretHash: g.sharedSecretHash, viewTag: g.viewTag, factory: F }
     expect(verifyStealthRegistration(ok)).toBe(true)
     expect(verifyStealthRegistration({ ...ok, viewTag: undefined })).toBe(true)
-    expect(verifyStealthRegistration({ ...ok, account: g.signer })).toBe(false)
+    // standard ERC-5564 scheme 1 EOA receipts are also accepted; unrelated addresses are rejected
+    expect(verifyStealthRegistration({ ...ok, account: g.signer })).toBe(true)
+    expect(verifyStealthRegistration({ ...ok, account: '0x000000000000000000000000000000000000dEaD' })).toBe(false)
     expect(verifyStealthRegistration({ ...ok, viewTag: (g.viewTag + 1) % 256 })).toBe(false)
     expect(verifyStealthRegistration({ ...ok, sharedSecretHash: new Uint8Array(32).fill(1) })).toBe(false)
     expect(verifyStealthRegistration({ ...ok, metaAddress: new Uint8Array(66) })).toBe(false)
@@ -138,5 +144,32 @@ describe('oneTimeAccountAddress', () => {
     expect(F.address.toLowerCase()).toBe('0x' + keccak256(Buffer.from('cofferdam-fixture-one-time-factory-v0')).slice(26))
     expect(F.initCodeHash).toBe(keccak256(Buffer.from('cofferdam-fixture-one-time-account-v0')))
     expect(Object.isFrozen(F)).toBe(true)
+  })
+
+  it('discovers and verifies stock ERC-5564 scheme 1 EOA payments from external wallets alongside CREATE2 accounts', () => {
+    const r = '0x' + '22'.repeat(32)
+    // Unmodified external ERC-5564 scheme 1 wallet (using independent ethers `reference`) pays `signer` directly with no factory.
+    const ext = reference(hexlify(meta), r)
+    const extR = Buffer.from(ext.R.slice(2), 'hex')
+    const keys = { viewingPrivateKey: vBytes, spendingPublicKey: meta.slice(0, 33), factory: F }
+
+    const eoaMatch = scanAnnouncement({ stealthAddress: ext.signer, ephemeralPublicKey: extR, viewTag: ext.viewTag }, keys)
+    expect(eoaMatch).not.toBeNull()
+    expect(eoaMatch?.kind).toBe('eoa')
+    expect(eoaMatch?.account).toBe(ext.signer)
+    expect(eoaMatch?.signer).toBe(ext.signer)
+
+    // Recipient's spending key derives the exact private key controlling the stock EOA.
+    const recovered = computeStealthPrivateKey(sBytes, vBytes, extR)
+    expect(recovered.signer).toBe(ext.signer)
+
+    // Cofferdam sender with the same `r` pays the CREATE2 account, matched as kind='account'.
+    const coff = generateStealthAddress(meta, F, Buffer.from(r.slice(2), 'hex'))
+    const acctMatch = scanAnnouncement(
+      { stealthAddress: coff.account, ephemeralPublicKey: coff.ephemeralPublicKey, viewTag: coff.viewTag },
+      keys,
+    )
+    expect(acctMatch?.kind).toBe('account')
+    expect(acctMatch?.account).toBe(coff.account)
   })
 })

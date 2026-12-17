@@ -277,11 +277,20 @@ export interface StealthAnnouncement {
   viewTag: number
 }
 
+/**
+ * Which address form an ERC-5564 scheme 1 announcement paid:
+ * - `'account'`: Cofferdam's CREATE2 `CofferdamOneTimeAccount` clone (`oneTimeAccountAddress(signer, factory)`).
+ * - `'eoa'`: the standard ERC-5564 scheme 1 EOA (`signer`, from a third-party ERC-5564 wallet).
+ */
+export type StealthAddressKind = 'account' | 'eoa'
+
 /** An announcement a scan found to be the user's. */
 export interface StealthMatch {
-  /** The one-time account. */
+  /** Whether the announcement paid Cofferdam's CREATE2 one-time account or a standard scheme 1 EOA. */
+  kind: StealthAddressKind
+  /** The announced receiving address: the CREATE2 one-time account (`kind === 'account'`) or `signer` (`kind === 'eoa'`). */
   account: string
-  /** Its stealth signer. */
+  /** Its stealth signer (the EOA address of P = S + h·G). */
   signer: string
   /** h, which the `addresses` route's registration carries (0086 question 18, ruled 2026-11-19). */
   sharedSecretHash: Uint8Array
@@ -316,9 +325,12 @@ export function scanAnnouncement(
   } catch {
     return null
   }
+  const target = announcement.stealthAddress.toLowerCase()
   const account = oneTimeAccountAddress(signer, keys.factory)
-  if (account.toLowerCase() !== announcement.stealthAddress.toLowerCase()) return null
-  return { account, signer, sharedSecretHash: h }
+  if (account.toLowerCase() === target) return { kind: 'account', account, signer, sharedSecretHash: h }
+  // Standard ERC-5564 scheme 1 interop (decision 0086, 2026-12-17): an external wallet pays `signer` directly.
+  if (signer.toLowerCase() === target) return { kind: 'eoa', account: signer, signer, sharedSecretHash: h }
+  return null
 }
 
 /**
@@ -370,7 +382,11 @@ export function verifyStealthRegistration(registration: {
     const { spendingPublicKey } = decodeMetaAddress(registration.metaAddress)
     if (registration.viewTag !== undefined && registration.viewTag !== registration.sharedSecretHash[0]) return false
     const signer = stealthSignerFromHash(spendingPublicKey, registration.sharedSecretHash)
-    return oneTimeAccountAddress(signer, registration.factory).toLowerCase() === registration.account.toLowerCase()
+    const target = registration.account.toLowerCase()
+    return (
+      oneTimeAccountAddress(signer, registration.factory).toLowerCase() === target ||
+      signer.toLowerCase() === target
+    )
   } catch {
     return false
   }
