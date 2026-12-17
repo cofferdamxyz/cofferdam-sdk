@@ -283,7 +283,8 @@ describe('relayUserOperations', () => {
       fetchImpl,
     })
     expect(res).toEqual({ txHash, receipt: 'success' })
-    expect(Array.isArray(postedBody?.userOps)).toBe(true)
-    expect((postedBody?.userOps as unknown[]).length).toBe(2)
+    const body = postedBody as { userOps?: unknown[] } | null
+    expect(Array.isArray(body?.userOps)).toBe(true)
+    expect(body?.userOps?.length).toBe(2)
   })
 })
