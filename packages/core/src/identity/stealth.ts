@@ -205,6 +205,38 @@ export function stealthSignerFromHash(spendingPublicKey: Uint8Array, sharedSecre
 }
 
 /**
+ * Compute `keccak256` of the standard 55-byte ERC-1167 minimal-proxy creation
+ * bytecode for `implementation`, matching `CofferdamOneTimeAccountFactory` and
+ * `CofferdamOT2AccountFactory`'s `INIT_CODE_HASH`.
+ */
+export function erc1167InitCodeHash(implementation: string): string {
+  const impl = hexToBytes(getAddress(implementation))
+  const prefix = hexToBytes('0x3d602d80600a3d3981f3363d3d373d3d3d363d73')
+  const suffix = hexToBytes('0x5af43d82803e903d91602b57fd5bf3')
+  const code = new Uint8Array(prefix.length + impl.length + suffix.length)
+  code.set(prefix, 0)
+  code.set(impl, prefix.length)
+  code.set(suffix, prefix.length + impl.length)
+  return hexlify(keccak_256(code))
+}
+
+/**
+ * Compute `keccak256` of the standard 45-byte ERC-1167 minimal-proxy runtime
+ * bytecode for `implementation`, matching `CofferdamOneTimeAccountFactory` and
+ * `CofferdamOT2AccountFactory`'s `CLONE_RUNTIME_CODE_HASH`.
+ */
+export function erc1167RuntimeCodeHash(implementation: string): string {
+  const impl = hexToBytes(getAddress(implementation))
+  const prefix = hexToBytes('0x363d3d373d3d3d363d73')
+  const suffix = hexToBytes('0x5af43d82803e903d91602b57fd5bf3')
+  const code = new Uint8Array(prefix.length + impl.length + suffix.length)
+  code.set(prefix, 0)
+  code.set(impl, prefix.length)
+  code.set(suffix, prefix.length + impl.length)
+  return hexlify(keccak_256(code))
+}
+
+/**
  * The one-time account a factory gives a stealth signer (CREATE2, the signer
  * left-padded to 32 bytes as the salt). The address an announcement names.
  *
@@ -294,6 +326,93 @@ export interface StealthMatch {
   signer: string
   /** h, which the `addresses` route's registration carries (0086 question 18, ruled 2026-11-19). */
   sharedSecretHash: Uint8Array
+}
+
+/** A one-time account factory tagged with its immutable generation identifier. */
+export interface StealthGenerationFactory extends OneTimeAccountFactory {
+  /** Stable generation identifier (for example `'ot1-sepolia-1'` or `'ot2-sepolia-1'`). */
+  readonly generationId: string
+}
+
+/** An announcement matched across one or more generations, or as a raw scheme-1 EOA. */
+export interface StealthGenerationMatch extends StealthMatch {
+  /** Matching generation id when `kind === 'account'`, or `null` when `kind === 'eoa'`. */
+  readonly generationId: string | null
+}
+
+/** Classification of a known stealth receipt address against configured one-time generations. */
+export type ClassifiedStealthReceipt =
+  | { readonly kind: 'account'; readonly generationId: string; readonly account: string }
+  | { readonly kind: 'eoa'; readonly generationId: null; readonly account: string }
+
+/**
+ * Classify an observed `receivingAddress` for a recovered stealth `signer`
+ * (`P = S + h·G`) across historical and current one-time generations without
+ * ever reinterpreting a raw EOA as a clone or silently reclassifying unknown rows.
+ */
+export function classifyStealthReceiptAddress(
+  signer: string,
+  receivingAddress: string,
+  factories: readonly StealthGenerationFactory[],
+): ClassifiedStealthReceipt | null {
+  const checksummedSigner = getAddress(signer)
+  const target = getAddress(receivingAddress).toLowerCase()
+  for (const factory of factories) {
+    const account = oneTimeAccountAddress(checksummedSigner, factory)
+    if (account.toLowerCase() === target) {
+      return { kind: 'account', generationId: factory.generationId, account }
+    }
+  }
+  if (checksummedSigner.toLowerCase() === target) {
+    return { kind: 'eoa', generationId: null, account: checksummedSigner }
+  }
+  return null
+}
+
+/**
+ * Scan one ERC-5564 scheme-1 announcement across multiple one-time account
+ * generations (for example OT2 and historical OT1) plus raw scheme-1 EOAs in a
+ * single viewing-key pass (`one-time-account-protocol.md` §3).
+ */
+export function scanAnnouncementAcrossGenerations(
+  announcement: StealthAnnouncement,
+  keys: {
+    viewingPrivateKey: Uint8Array
+    spendingPublicKey: Uint8Array
+    factories: readonly StealthGenerationFactory[]
+  },
+): StealthGenerationMatch | null {
+  asScalar('viewing private key', keys.viewingPrivateKey)
+  asPoint('spending public key', keys.spendingPublicKey)
+  let R
+  try {
+    R = asPoint('ephemeral public key', announcement.ephemeralPublicKey)
+  } catch {
+    return null
+  }
+  const shared = secp256k1.getSharedSecret(keys.viewingPrivateKey, R.toRawBytes(true), true)
+  const h = keccak_256(shared)
+  if (h[0] !== announcement.viewTag) return null
+  let signer: string
+  try {
+    signer = stealthSignerFromHash(keys.spendingPublicKey, h)
+  } catch {
+    return null
+  }
+  let classified: ClassifiedStealthReceipt | null
+  try {
+    classified = classifyStealthReceiptAddress(signer, announcement.stealthAddress, keys.factories)
+  } catch {
+    return null
+  }
+  if (!classified) return null
+  return {
+    kind: classified.kind,
+    generationId: classified.generationId,
+    account: classified.account,
+    signer,
+    sharedSecretHash: h,
+  }
 }
 
 /**

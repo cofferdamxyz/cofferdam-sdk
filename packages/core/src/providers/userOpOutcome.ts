@@ -20,8 +20,9 @@
 
 import { Interface, type Log, type Provider, type TransactionReceipt } from 'ethers'
 
-/** EntryPoint v0.7's per-op outcome events. */
+/** EntryPoint v0.7/v0.9 per-op outcome and execution-boundary events. */
 export const ENTRY_POINT_EVENTS_ABI = [
+  'event BeforeExecution()',
   'event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)',
   'event UserOperationRevertReason(bytes32 indexed userOpHash, address indexed sender, uint256 nonce, bytes revertReason)',
   'event PostOpRevertReason(bytes32 indexed userOpHash, address indexed sender, uint256 nonce, bytes revertReason)',
@@ -29,6 +30,7 @@ export const ENTRY_POINT_EVENTS_ABI = [
 ] as const
 
 const EVENTS_IFACE = new Interface(ENTRY_POINT_EVENTS_ABI as unknown as string[])
+const BEFORE_EXECUTION_TOPIC = EVENTS_IFACE.getEvent('BeforeExecution')!.topicHash
 const USER_OPERATION_EVENT_TOPIC = EVENTS_IFACE.getEvent('UserOperationEvent')!.topicHash
 
 /** What the EntryPoint's logs say became of one op. */
@@ -70,6 +72,63 @@ export function userOperationOutcome(
   if (success === null) return { status: 'missing' }
   if (success) return { status: 'success' }
   return { status: 'reverted', ...(failure ?? { stage: 'execution' as const, revertData: '0x' }) }
+}
+
+/** One operation's isolated execution logs and EntryPoint outcome inside a `handleOps` receipt. */
+export interface UserOperationLogSlice<TLog extends Pick<Log, 'address' | 'topics' | 'data'> = Pick<Log, 'address' | 'topics' | 'data'>> {
+  readonly outcome: Exclude<UserOperationOutcome, { status: 'missing' }>
+  readonly logs: readonly TLog[]
+}
+
+/**
+ * Isolate the log window belonging strictly to `userOpHash` inside an EntryPoint
+ * `handleOps` transaction receipt (`one-time-account-protocol.md` §2.5).
+ *
+ * EntryPoint emits `BeforeExecution()` after validating all ops, then runs each
+ * op in order and closes it with `UserOperationEvent(userOpHash, ...)`. Slicing
+ * from immediately after the previous `UserOperationEvent` (or `BeforeExecution`)
+ * through `userOpHash`'s own `UserOperationEvent` guarantees unrelated ops
+ * sharing the same transaction are never summed or confused.
+ *
+ * Returns `null` when `userOpHash` has no `UserOperationEvent` (or appears more
+ * than once on `entryPoint`).
+ */
+export function sliceUserOperationLogs<TLog extends Pick<Log, 'address' | 'topics' | 'data'>>(
+  logs: readonly TLog[],
+  entryPoint: string,
+  userOpHash: string,
+): UserOperationLogSlice<TLog> | null {
+  const ep = entryPoint.toLowerCase()
+  const hash = userOpHash.toLowerCase()
+  let endIdx = -1
+  for (let i = 0; i < logs.length; i++) {
+    const log = logs[i]!
+    if (
+      log.address.toLowerCase() === ep &&
+      log.topics[0]?.toLowerCase() === USER_OPERATION_EVENT_TOPIC &&
+      log.topics[1]?.toLowerCase() === hash
+    ) {
+      if (endIdx !== -1) return null
+      endIdx = i
+    }
+  }
+  if (endIdx === -1) return null
+
+  let startIdx = 0
+  for (let i = endIdx - 1; i >= 0; i--) {
+    const log = logs[i]!
+    if (log.address.toLowerCase() !== ep) continue
+    const topic0 = log.topics[0]?.toLowerCase()
+    if (topic0 === USER_OPERATION_EVENT_TOPIC || topic0 === BEFORE_EXECUTION_TOPIC) {
+      startIdx = i + 1
+      break
+    }
+  }
+
+  const sliced = logs.slice(startIdx, endIdx + 1)
+  const outcome = userOperationOutcome(sliced, entryPoint, userOpHash)
+  if (outcome.status === 'missing') return null
+  return { outcome, logs: sliced }
 }
 
 /**
