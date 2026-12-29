@@ -25,7 +25,13 @@ import type {
   SignInSessionRequest,
 } from './types.js'
 
-/** The policy a provider gets from `Cofferdam.signIn`; the caller's object is left as it is. */
+/**
+ * The policy a provider gets from `Cofferdam.signIn`. A session request that has
+ * a `prf` property, whatever it holds, is rebuilt from its named fields without
+ * it; `audience` and `ttlMs` are then present, as `undefined` when not given.
+ * One without it is passed on as the caller's own object. Never changes the
+ * caller's object.
+ */
 function withoutPrfRequest(policy: SignInPolicy): SignInPolicy {
   const requested = policy.session
   if (!requested || !('prf' in requested)) return policy
@@ -55,7 +61,11 @@ const ANSWER_FIELDS = Object.keys({
 
 /**
  * The provider's own answer when it has no `prf` property. With one, whatever
- * it holds, a copy without it: each other field read once, inherited ones too.
+ * it holds, a plain object without it: every named field, inherited or not, and
+ * the extra fields that are own and enumerable, each read once. The prototype,
+ * symbol keys and other extra fields are not carried over; nested objects are
+ * shared. Only the `prf` property is looked at, and only now: an output in
+ * another field, or one added to the answer later, is not removed.
  */
 function withoutPrfOutput(response: SignInResponse): SignInResponse {
   if (!('prf' in response)) return response
@@ -104,13 +114,13 @@ export class Cofferdam {
    * in later phases it opens the Cofferdam mobile app via deep-link and waits
    * for the return callback.
    *
-   * The answer stays in memory as the current session, so it never carries a
-   * passkey's PRF output (`SignInResponse.prf`). `policy.session.prf` is not
-   * passed on, so the passkey is not asked: the request works only on
-   * `NativeAccountProvider.signIn`, called directly. An output a provider
-   * answers anyway is removed. That guards against a mistake, not against the
-   * provider: it is code you chose, and it can keep an output for itself or
-   * answer differently to every question.
+   * The answer stays in memory as the current session, so a passkey's PRF
+   * output does not belong in it (`SignInResponse.prf`). A `policy.session.prf`
+   * that is there when this is called is not passed on: the request works only
+   * on `NativeAccountProvider.signIn`, called directly. A `prf` property that an
+   * answer arrives with is removed, and its array overwritten. That covers one
+   * mistake, not every one: the rules a provider has to keep are at
+   * `CofferdamProvider.signIn`, and the SDK does not check them.
    */
   async signIn(opts?: { policy?: SignInPolicy | undefined }): Promise<SignInResponse> {
     const policy: SignInPolicy = {

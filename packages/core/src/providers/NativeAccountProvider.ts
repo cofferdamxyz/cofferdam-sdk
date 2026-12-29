@@ -543,11 +543,11 @@ export class NativeAccountProvider implements CofferdamProvider {
 
   async signIn(policy: SignInPolicy): Promise<SignInResponse> {
     // Read once, before the first await: the token's tier and the decision to
-    // ask for the PRF output come from the same copy, whatever the caller does
-    // to its object meanwhile.
+    // ask for the PRF output come from the same copy, whichever fields the
+    // caller replaces meanwhile. `deviceKey` itself is shared, not copied.
     const requested = policy.session
     const session = requested ? readSessionRequest(requested) : undefined
-    // Secret: it goes only into the returned `prf` field.
+    // Secret: this method puts it only into the returned `prf` field.
     let prfFirst: Uint8Array | undefined
     try {
       const response = await this.signInWith(policy, session, (first) => {
@@ -660,7 +660,8 @@ export class NativeAccountProvider implements CofferdamProvider {
    * The signer for one device-bound session. With a PRF request the signer can
    * evaluate, this is a signer made for that one call: it signs and evaluates
    * in one prompt, hands the output to `onPrf` and gives back only the
-   * signature, so the token code never sees the output.
+   * signature. The public key is passed on as the signer returned it, so the
+   * signer must not put an output there (`PasskeySigner.publicKey`).
    */
   private sessionSigner(
     request: PasskeyPrfRequest | undefined,
@@ -1369,12 +1370,16 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-/** One reading of a session request. Only a fast session keeps its PRF request. */
+/**
+ * One reading of a session request. Only a fast session keeps its PRF request.
+ * The salt is copied; `deviceKey` stays the caller's object.
+ */
 function readSessionRequest(request: SignInSessionRequest): SignInSessionRequest {
   const { tier, deviceKey, audience, ttlMs } = request
   const prf = tier === 'fast' ? request.prf : undefined
   const salt: unknown = prf?.first
-  // Anything else would be turned into other bytes, and so into another key.
+  // Copying a string or a bare `ArrayBuffer` would give other bytes, and so
+  // another key. A salt whose buffer was transferred away throws in the copy.
   if (prf && !(salt instanceof Uint8Array)) {
     throw new Error('[cofferdam-sdk] session.prf.first must be a Uint8Array.')
   }

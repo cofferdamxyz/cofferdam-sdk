@@ -57,8 +57,8 @@ export interface WebAuthnAuthenticateOptions {
 
 /**
  * An assertion and what its extensions answered. `extensions` stands beside
- * the signed fields: `encodeWebAuthnInnerSignature` never reads it, so a PRF
- * output cannot reach a signature or a token.
+ * the signed fields, and `encodeWebAuthnInnerSignature` never reads it: a PRF
+ * output belongs there and in no other field.
  */
 export type WebAuthnAssertionWithExtensions = WebAuthnAssertion & {
   /** `prf` holds `clientExtensionResults.prf.results` as bytes. SECRET, see `PasskeyPrfOutput`. */
@@ -73,11 +73,19 @@ export type WebAuthnAssertionWithExtensions = WebAuthnAssertion & {
  * PRF extension in the same assertion and returns the output in `extensions`;
  * an authenticator that ignores `opts`, or a platform without PRF, leaves
  * `extensions` out. The output must be a `Uint8Array` of the SDK's own
- * JavaScript realm, 32 bytes long, and a fresh one for each answer, because the
- * SDK or the caller overwrites it: any other value, or one that is all zero,
- * counts as no answer. The adapter owns whatever it decoded the output from
- * (strings, buffers), and answers no extension it was not asked for: `sign()`
- * does not look for one.
+ * JavaScript realm (a subclass such as Node's `Buffer` is one), 32 bytes long
+ * and not all zero: anything else counts as no answer.
+ *
+ * Rules for an adapter that the SDK does not check:
+ *   - Answer with a fresh array each time: the SDK or the caller overwrites it.
+ *   - Do not answer in shared memory (`SharedArrayBuffer`). The SDK recognises
+ *     bytes that `first` and `second` share only when both views are on the same
+ *     buffer object; otherwise clearing `second` can change `first`.
+ *   - Answer no extension that was not asked for: `sign()` does not look for
+ *     one and does not overwrite one.
+ *   - Clear what the output was decoded from (strings aside), and an output that
+ *     cannot be handed over: when reading `first` throws, the SDK does not
+ *     reach `second`.
  */
 export interface WebAuthnAuthenticator {
   authenticate(
@@ -301,7 +309,11 @@ export class WebAuthnPasskeySigner implements PasskeySigner {
 
   /**
    * One assertion that signs `digest` and evaluates the PRF extension: one
-   * prompt for both. A byte view the caller does not receive is overwritten.
+   * prompt for both. A byte view that was read and that the caller does not
+   * receive is overwritten: a refused `first`, `second` outside the bytes it
+   * shares with the returned `first`, and both when the encoding fails. Not
+   * overwritten: a string, a list of numbers or a bare `ArrayBuffer`, and a
+   * `second` that was never read because reading `first` threw.
    */
   async signWithPrf(digest: Uint8Array, prf: PasskeyPrfRequest): Promise<PasskeySignatureWithPrf> {
     const assertion = await this.authenticator.authenticate(getBytes(digest), { prf })
@@ -332,9 +344,8 @@ export function webAuthnConfig(pub: P256PublicKey): string {
 
 /**
  * A software `WebAuthnAuthenticator` that synthesises a valid assertion with a
- * held P-256 key — the format a hardware authenticator emits, and the bytes of
- * contracts/test/helpers/authority.ts `signWebAuthn`. For tests and local
- * PoC only: there is no biometric gate and the key is in memory.
+ * held P-256 key, in the format a hardware authenticator emits. For tests and
+ * local PoC only: there is no biometric gate and the key is in memory.
  *
  * `flags` defaults to UP|UV|BE|BS (0x1d): a synced platform passkey that did UV.
  *

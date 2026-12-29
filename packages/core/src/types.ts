@@ -65,12 +65,20 @@ export interface SignInSessionRequest {
    * Ask the passkey to evaluate the WebAuthn PRF extension over `first` in the
    * same prompt that signs the session. Only for a `fast` session; a `slow` one
    * never asks. `NativeAccountProvider.signIn` returns the output as
-   * `SignInResponse.prf`, or leaves it out when the signer or the platform does
-   * not answer: never an error, and never a prompt more than without it
-   * (a sign-in that also deploys the account asks for that separately).
+   * `SignInResponse.prf`, or leaves it out when the signer or the platform gives
+   * no usable answer: that is no error. A refused prompt, or an adapter that
+   * throws, still is. The request adds no prompt. A sign-in that also deploys
+   * the account through the relay (`relayerUrl`) asks for its own passkey
+   * signature for that, with or without this request.
+   *
+   * `first` must be a `Uint8Array` of the SDK's own JavaScript realm. For a
+   * `fast` session anything else is refused before the prompt, and one whose
+   * buffer was transferred away throws. `NativeAccountProvider.signIn` copies it
+   * when it is called.
    *
    * Works only on `NativeAccountProvider.signIn`: `Cofferdam.signIn` keeps its
-   * answer as the current session, so it does not pass this request on.
+   * answer as the current session, so it does not pass on a request that is
+   * there when it is called.
    */
   prf?: PasskeyPrfRequest | undefined
 }
@@ -255,9 +263,11 @@ export interface SignInResponse {
    * The passkey's PRF output, only when `policy.session.prf` asked for it and
    * the passkey answered. SECRET, and only for the direct caller of
    * `NativeAccountProvider.signIn`: take it out before you log, store or pass
-   * on this response, and overwrite it once used. It is in no token, and
-   * `Cofferdam.signIn` never returns or keeps it: it removes the field from an
-   * answer that has one, and overwrites the array itself.
+   * on this response, and overwrite it once used. With the SDK's own signer it
+   * is in no token; the rule for another signer is at `PasskeySigner.publicKey`.
+   * `Cofferdam.signIn` removes this field from an answer that arrives with it,
+   * and overwrites the array itself. It looks at no other field: see
+   * `CofferdamProvider.signIn`.
    */
   prf?: PasskeyPrfOutput | undefined
 
@@ -306,6 +316,18 @@ export interface CofferdamConfig {
  */
 export interface CofferdamProvider {
   readonly mode: NetworkMode
+  /**
+   * Sign the user in. `Cofferdam.signIn` keeps the answer as the current
+   * session. Rules for a provider that the SDK does not check:
+   *   - A passkey's PRF output goes into the answer's `prf` field and into no
+   *     other. `Cofferdam.signIn` removes only the `prf` property it finds when
+   *     the answer arrives.
+   *   - Do not fill in an answer after returning it. One that arrives without a
+   *     `prf` property may be kept as the same object.
+   *   - Read `policy.session` before the first `await`. A session request without
+   *     a `prf` property is the caller's own object, so a later reading sees
+   *     what the caller has put there meanwhile.
+   */
   signIn(policy: SignInPolicy): Promise<SignInResponse>
   signOut?(): void
 

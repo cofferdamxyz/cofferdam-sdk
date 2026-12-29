@@ -45,7 +45,10 @@ export type PasskeySignatureScheme = 'p256' | 'webauthn'
 
 /** Input of the WebAuthn PRF extension: what the passkey evaluates in the same prompt that signs. */
 export interface PasskeyPrfRequest {
-  /** `extensions.prf.eval.first`: the caller's fixed salt. Public, not a secret. */
+  /**
+   * `extensions.prf.eval.first`: the caller's fixed salt. Public, not a secret.
+   * A `Uint8Array` of the SDK's own JavaScript realm; its length is not checked.
+   */
   first: Uint8Array
 }
 
@@ -61,8 +64,10 @@ export interface PasskeyPrfOutput {
 
 /**
  * The one check for a PRF output: 32 bytes in a `Uint8Array` of this JavaScript
- * realm, not all zero. Zeros are an array that was already overwritten and
- * handed out again, and a key derived from them would be one anybody knows.
+ * realm, not all zero. Why an output is zero cannot be known here (it may be an
+ * array that was already overwritten), but a key derived from zeros is one
+ * anybody can compute, so they are refused. Whether the array is a fresh one is
+ * not checked.
  */
 export function isPrfOutput(value: unknown): value is Uint8Array {
   return value instanceof Uint8Array && value.length === 32 && value.some((byte) => byte !== 0)
@@ -71,8 +76,10 @@ export function isPrfOutput(value: unknown): value is Uint8Array {
 /**
  * Overwrite a PRF output nobody will receive. Takes whatever an authenticator
  * answered: a byte view is cleared, anything else (a string, a list of numbers,
- * a bare `ArrayBuffer`) is left alone. Bytes that `keep` shares with the view
- * stay, because a caller still receives those.
+ * a bare `ArrayBuffer`) is left as it is. Bytes that `keep` shares with the view
+ * stay, because a caller still receives those. Sharing is recognised only when
+ * both views are on the same buffer object, so outputs in shared memory
+ * (`SharedArrayBuffer`) are not supported.
  */
 export function wipeBytes(value: unknown, keep?: Uint8Array): void {
   if (!ArrayBuffer.isView(value)) return
@@ -91,9 +98,9 @@ export function wipeBytes(value: unknown, keep?: Uint8Array): void {
 
 /** What `PasskeySigner.signWithPrf` answers. */
 export interface PasskeySignatureWithPrf {
-  /** The same value `sign()` returns. */
+  /** A signature over the digest in the format `sign()` returns. */
   signature: string
-  /** Absent when the authenticator did not evaluate the PRF: not an error. */
+  /** Absent when the authenticator gave no usable PRF output: not an error. */
   prf?: PasskeyPrfOutput | undefined
 }
 
@@ -103,7 +110,13 @@ export interface PasskeySignatureWithPrf {
  * over the account's transaction digest.
  */
 export interface PasskeySigner {
-  /** The P-256 public key, used to build the on-chain authority `config`. */
+  /**
+   * The P-256 public key, used to build the on-chain authority `config`.
+   *
+   * A session token keeps the object returned here and is written with every
+   * enumerable field on it. Return an object that holds the public key only,
+   * and never the one `signWithPrf` answers with. The SDK does not check this.
+   */
   publicKey(): Promise<P256PublicKey>
   /**
    * Sign a 32-byte `digest`, returning a 0x-prefixed 64-byte `r || s` hex
@@ -113,6 +126,11 @@ export interface PasskeySigner {
   /**
    * Sign `digest` as `sign()` does and evaluate the WebAuthn PRF extension in
    * the same prompt. Optional: a signer without it signs in without a PRF output.
+   *
+   * Rules the SDK does not check: answer with an object of its own, never the
+   * one `publicKey()` returned, and with a fresh array each time, because the
+   * SDK or the caller overwrites it. Outputs in shared memory
+   * (`SharedArrayBuffer`) are not supported.
    */
   signWithPrf?(digest: Uint8Array, prf: PasskeyPrfRequest): Promise<PasskeySignatureWithPrf>
   /**

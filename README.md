@@ -135,7 +135,7 @@ if (proof.jkt !== att.cnf.jkt) throw new Error('not signed by the session device
 
 #### A passkey's PRF output in the same prompt
 
-A `fast` session can also ask the passkey to evaluate the WebAuthn PRF extension, so the prompt that signs the session also returns 32 bytes only that passkey can reproduce. The request adds no prompt; a sign-in that also deploys the account asks for that separately, with or without it.
+A `fast` session can also ask the passkey to evaluate the WebAuthn PRF extension, so the prompt that signs the session also returns 32 bytes only that passkey can reproduce. The request adds no prompt. A sign-in that also deploys the account through the relay (`relayerUrl`) asks for its own passkey signature for that, with or without the request; a deployment with `deployerPrivateKey` does not.
 
 ```ts
 import { COFFERDAM_PRF_SALT, derivePrfEnvelopeKey } from '@cofferdam/sdk'
@@ -153,7 +153,26 @@ if (prf) {
 }
 ```
 
-The output is a secret. It is never part of the token; take it out of the response before you log, store or pass that on, and overwrite it once used. The request works only on `NativeAccountProvider.signIn`, called directly: `Cofferdam.signIn`, and so the React provider, keeps its answer as the current session, so it does not pass the request on, and it removes an output that a provider answers anyway and overwrites that array. `signIn` reads the session request when it is called; changing the object afterwards has no effect. `prf` is absent, with no error and no extra prompt, when the platform does not answer, when the signer has no `signWithPrf`, and for a `slow` session, which never asks. `WebAuthnPasskeySigner` has the method and passes the request to your authenticator as `authenticate(challenge, { prf: { first } })`; the authenticator returns the output as `extensions: { prf: { first } }` beside the assertion, as a `Uint8Array` of 32 bytes from the SDK's own JavaScript realm; a fresh one for each answer; anything else, or 32 zero bytes, counts as no answer. Your authenticator owns what it decoded those bytes from, and JavaScript cannot promise that no temporary copy is left.
+The output is a secret. Take it out of the response before you log, store or pass that on, and overwrite it once used. With the SDK's own signer it is not in the token.
+
+- **Where it works.** Only on `NativeAccountProvider.signIn`, called directly. `Cofferdam.signIn`, and so the React provider, keeps its answer as the current session. It does not pass on a `prf` request that is there when it is called, and it removes the `prf` property an answer arrives with and overwrites that array.
+- **The salt.** `first` must be a `Uint8Array` of the SDK's own JavaScript realm. For a `fast` session anything else is refused before the prompt, and one whose buffer was transferred away throws. Its length is not checked.
+- **When it is read.** `NativeAccountProvider.signIn` reads the session request when it is called and copies the salt; replacing a field afterwards has no effect. `deviceKey` is not copied.
+- **No answer.** `prf` is absent, with no error and no extra prompt, when the platform does not answer, when the signer has no `signWithPrf`, when the answer is not usable, and for a `slow` session, which never asks. A refused prompt, or an authenticator that throws, is still an error.
+- **What a removed `prf` changes.** `Cofferdam.signIn` rebuilds such an answer as a plain object: its prototype, symbol keys and extra fields that are inherited or non-enumerable are not carried over, and nested objects are shared. A session request rebuilt without `prf` has `audience` and `ttlMs` present, as `undefined` when they were not given.
+
+`WebAuthnPasskeySigner` has `signWithPrf` and passes the request to your authenticator as `authenticate(challenge, { prf: { first } })`. The authenticator returns the output as `extensions: { prf: { first } }` beside the assertion: a `Uint8Array` of the SDK's own realm, 32 bytes long and not all zero. Anything else counts as no answer.
+
+If you write your own provider, signer or authenticator, keep these rules. The SDK does not check them:
+
+- **Provider: the output goes into `prf` only.** Do not keep it in another field of the answer, and do not fill in an answer after returning it. `Cofferdam.signIn` removes only the `prf` property it finds when the answer arrives.
+- **Provider: read the session request at once.** A request without a `prf` property is passed on as the caller's own object, so a provider that reads it after waiting sees what the caller has put there meanwhile.
+- **Signer: keep the public key apart.** The token keeps the public-key object that the signer returned, with every enumerable field on it. Do not use one object for the public key and for the result of `signWithPrf`.
+- **Signer and authenticator: no shared memory.** Outputs in a `SharedArrayBuffer` are not supported: the SDK recognises bytes that two outputs share only when both views are on the same buffer object.
+- **Signer and authenticator: a fresh array for each answer**, because the SDK or the caller overwrites it.
+- **Authenticator: answer only what was asked.** `sign()` does not look for an extension answer and does not overwrite one.
+
+The SDK overwrites a byte view that it has read and that nobody receives: a refused output, an unasked `second` (except bytes it shares with the returned output), and an output whose sign-in failed afterwards. It does not overwrite a string, a list of numbers or a bare `ArrayBuffer`, nor a `second` it did not reach because reading `first` threw. Your authenticator owns what it decoded the bytes from, and JavaScript cannot promise that no temporary copy is left.
 
 ## Root keys from the recovery phrase
 
