@@ -89,7 +89,9 @@ import { accountReplaySafeHash, successionDigest, type AccountSuccession } from 
 import {
   DeterministicPasskeySigner,
   encodePasskeyConfig,
+  type PasskeyPrfRequest,
   type PasskeySigner,
+  wipeBytes,
   type P256PublicKey,
 } from '../identity/passkey.js'
 import {
@@ -539,6 +541,29 @@ export class NativeAccountProvider implements CofferdamProvider {
   // ── CofferdamProvider ───────────────────────────────────────────────────────
 
   async signIn(policy: SignInPolicy): Promise<SignInResponse> {
+    // Read once, before the first await: the token's tier and the decision to
+    // ask for the PRF output come from the same copy, whatever the caller does
+    // to its object meanwhile.
+    const session = policy.session ? readSessionRequest(policy.session) : undefined
+    // Secret: it goes only into the returned `prf` field.
+    let prfFirst: Uint8Array | undefined
+    try {
+      const response = await this.signInWith(policy, session, (first) => {
+        prfFirst = first
+      })
+      return prfFirst ? { ...response, prf: { first: prfFirst } } : response
+    } catch (error) {
+      wipeBytes(prfFirst)
+      throw error
+    }
+  }
+
+  /** The sign-in itself. `session` replaces `policy.session`, which is not read again. */
+  private async signInWith(
+    policy: SignInPolicy,
+    session: SignInSessionRequest | undefined,
+    onPrf: (first: Uint8Array) => void,
+  ): Promise<SignInResponse> {
     await sleep(this.config.latencyMs)
 
     const accountAddress = await this.getAccountAddress()
@@ -577,28 +602,23 @@ export class NativeAccountProvider implements CofferdamProvider {
     // (workspace decision 0055): the envelope names the caller's fresh device
     // key, expires with its tier, and is useless without that key's proofs.
     let attestation: string
-    // The passkey's PRF output, when `policy.session.prf` asked for it. Secret:
-    // it goes only into the returned `prf` field.
-    let prfFirst: Uint8Array | undefined
     if (this.config.genesis.kind === 'session') {
-      if (policy.session) {
+      if (session) {
         throw new Error('[cofferdam-sdk] device-bound sessions need a passkey genesis; the session-signer lane signs csa-sess1.')
       }
       attestation = await this.signSessionModeAttestation(fields)
-    } else if (policy.session) {
-      const cap = SESSION_TIER_MAX_LIFETIME_MS[policy.session.tier]
-      const ttlMs = Math.min(policy.session.ttlMs ?? cap, cap)
+    } else if (session) {
+      const cap = SESSION_TIER_MAX_LIFETIME_MS[session.tier]
+      const ttlMs = Math.min(session.ttlMs ?? cap, cap)
       attestation = await signSessionAttestationV2({
-        signer: this.sessionSigner(policy.session, (first) => {
-          prfFirst = first
-        }),
+        signer: this.sessionSigner(session.prf, onPrf),
         publicKey: await this.publicKey(),
         fields: {
           ...fields,
           expiresAt: issuedAt + ttlMs,
-          aud: policy.session.audience ?? CSA_AUDIENCE_PLANE,
-          tier: policy.session.tier,
-          jkt: jwkThumbprint(await policy.session.deviceKey.publicKey()),
+          aud: session.audience ?? CSA_AUDIENCE_PLANE,
+          tier: session.tier,
+          jkt: jwkThumbprint(await session.deviceKey.publicKey()),
         },
       })
     } else {
@@ -628,7 +648,6 @@ export class NativeAccountProvider implements CofferdamProvider {
         issuedAt,
       }),
       attestation,
-      ...(prfFirst ? { prf: { first: prfFirst } } : {}),
       authority: this.genesisDescriptor(),
       migrationStatus,
       accountDeployed: deployed,
@@ -636,22 +655,29 @@ export class NativeAccountProvider implements CofferdamProvider {
   }
 
   /**
-   * The signer for one device-bound session. When a fast session asks for the
-   * PRF output and the signer can evaluate it, this is a signer made for that
-   * one call: it signs and evaluates in one prompt, hands the output to `onPrf`
-   * and gives back only the signature, so the token code never sees the output.
+   * The signer for one device-bound session. With a PRF request the signer can
+   * evaluate, this is a signer made for that one call: it signs and evaluates
+   * in one prompt, hands the output to `onPrf` and gives back only the
+   * signature, so the token code never sees the output.
    */
-  private sessionSigner(session: SignInSessionRequest, onPrf: (first: Uint8Array) => void): PasskeySigner {
+  private sessionSigner(
+    request: PasskeyPrfRequest | undefined,
+    onPrf: (first: Uint8Array) => void,
+  ): PasskeySigner {
     const signer = this.signer
-    const request = session.prf
-    if (!request || session.tier !== 'fast' || !signer.signWithPrf) return signer
+    if (!request || !signer.signWithPrf) return signer
     return {
       publicKey: () => signer.publicKey(),
-      ...(signer.scheme ? { scheme: signer.scheme } : {}),
+      // Read when the token code reads it, after signing, as on the signer itself.
+      get scheme() {
+        return signer.scheme ?? 'p256'
+      },
       sign: async (digest) => {
         const { signature, prf } = await signer.signWithPrf!(digest, request)
+        const first: unknown = prf?.first
         // Anything but 32 bytes is not a PRF output: treated as no answer.
-        if (prf?.first instanceof Uint8Array && prf.first.length === 32) onPrf(prf.first)
+        if (first instanceof Uint8Array && first.length === 32) onPrf(first)
+        else wipeBytes(first)
         return signature
       },
     }
@@ -1336,6 +1362,13 @@ export class NativeAccountProvider implements CofferdamProvider {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/** One reading of a session request. Only a fast session keeps its PRF request. */
+function readSessionRequest(request: SignInSessionRequest): SignInSessionRequest {
+  const { tier, deviceKey, audience, ttlMs } = request
+  const prf = tier === 'fast' ? request.prf : undefined
+  return { tier, deviceKey, audience, ttlMs, prf: prf && { first: Uint8Array.from(prf.first) } }
 }
 
 function encodeSessionToken(payload: object): string {

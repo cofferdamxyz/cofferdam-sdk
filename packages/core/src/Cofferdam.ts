@@ -12,6 +12,7 @@ import {
   nextMigrationStatus,
   PasskeyUpgradeUnsupportedError,
 } from './identity/authority.js'
+import { wipeBytes } from './identity/passkey.js'
 import { MockProvider } from './providers/MockProvider.js'
 import type {
   CofferdamConfig,
@@ -22,6 +23,21 @@ import type {
   SignInPolicy,
   SignInResponse,
 } from './types.js'
+
+/** The policy a provider gets from `Cofferdam.signIn`; the caller's object is left as it is. */
+function withoutPrfRequest(policy: SignInPolicy): SignInPolicy {
+  if (!policy.session?.prf) return policy
+  const { tier, deviceKey, audience, ttlMs } = policy.session
+  return { ...policy, session: { tier, deviceKey, audience, ttlMs } }
+}
+
+/** The provider's own answer, or a copy without the PRF output if one came unasked. */
+function withoutPrfOutput(response: SignInResponse): SignInResponse {
+  if (!response.prf) return response
+  const { prf, ...rest } = response
+  wipeBytes(prf?.first)
+  return rest
+}
 
 export class Cofferdam {
   readonly scope: string
@@ -59,16 +75,16 @@ export class Cofferdam {
    * for the return callback.
    *
    * The answer stays in memory as the current session, so it never carries a
-   * passkey's PRF output (`SignInResponse.prf`): a caller that needs it calls
-   * `NativeAccountProvider.signIn` itself.
+   * passkey's PRF output (`SignInResponse.prf`). `policy.session.prf` is not
+   * passed on, so the passkey is not asked: the request works only on
+   * `NativeAccountProvider.signIn`, called directly.
    */
   async signIn(opts?: { policy?: SignInPolicy | undefined }): Promise<SignInResponse> {
     const policy: SignInPolicy = {
       ...this.defaultPolicy,
       ...(opts?.policy ?? {}),
     }
-    const { prf, ...result } = await this.provider.signIn(policy)
-    prf?.first.fill(0)
+    const result = withoutPrfOutput(await this.provider.signIn(withoutPrfRequest(policy)))
     this.currentSession = await this.withUpgradeDirective(result, policy)
     return this.currentSession
   }

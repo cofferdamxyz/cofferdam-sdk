@@ -117,6 +117,30 @@ describe('WebAuthn assertion encoding', () => {
     expect(verifyWebAuthnAssertion(out.signature, digest, softwareWebAuthnPublicKey(priv))).toBe(true)
     expect(out.prf!.first).toHaveLength(32)
   })
+
+  it('signWithPrf overwrites an output it cannot return, and its error does not carry it', async () => {
+    const digest = getBytes(keccak256(toUtf8Bytes('d6')))
+    const answer = await softwareWebAuthnAuthenticator(priv).authenticate(digest)
+    const first = new Uint8Array(32).fill(0xa5)
+    const second = new Uint8Array(32).fill(0xa6)
+    const signer = (over: object) =>
+      new WebAuthnPasskeySigner(softwareWebAuthnPublicKey(priv), {
+        authenticate: async () => ({ ...answer, extensions: { prf: { first, second } }, ...over }),
+      })
+
+    // `second` was never asked for: it goes nowhere.
+    const out = await signer({}).signWithPrf(digest, { first: new Uint8Array(32) })
+    expect(out.prf).toEqual({ first })
+    expect(out.prf!.first).toBe(first)
+    expect(second).toEqual(new Uint8Array(32))
+
+    const error = (await signer({ clientDataJSON: '{}' })
+      .signWithPrf(digest, { first: new Uint8Array(32) })
+      .catch((e: unknown) => e)) as Error
+    expect(error.message).toContain('clientDataJSON missing')
+    expect(String(error.stack)).not.toContain('a5'.repeat(32))
+    expect(first).toEqual(new Uint8Array(32))
+  })
 })
 
 // ── Integration ───────────────────────────────────────────────────────────────

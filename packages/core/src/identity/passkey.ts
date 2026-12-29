@@ -59,6 +59,14 @@ export interface PasskeyPrfOutput {
   first: Uint8Array
 }
 
+/**
+ * Overwrite a PRF output nobody will receive. Takes whatever an authenticator
+ * answered: any byte view is cleared, everything else is left alone.
+ */
+export function wipeBytes(value: unknown): void {
+  if (ArrayBuffer.isView(value)) new Uint8Array(value.buffer, value.byteOffset, value.byteLength).fill(0)
+}
+
 /** What `PasskeySigner.signWithPrf` answers. */
 export interface PasskeySignatureWithPrf {
   /** The same value `sign()` returns. */

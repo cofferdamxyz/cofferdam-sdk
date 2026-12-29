@@ -135,7 +135,7 @@ if (proof.jkt !== att.cnf.jkt) throw new Error('not signed by the session device
 
 #### A passkey's PRF output in the same prompt
 
-A `fast` session can also ask the passkey to evaluate the WebAuthn PRF extension, so one prompt signs the session and returns 32 bytes only that passkey can reproduce:
+A `fast` session can also ask the passkey to evaluate the WebAuthn PRF extension, so the prompt that signs the session also returns 32 bytes only that passkey can reproduce. The request adds no prompt; a sign-in that also deploys the account asks for that separately, with or without it.
 
 ```ts
 import { COFFERDAM_PRF_SALT, derivePrfEnvelopeKey } from '@cofferdam/sdk'
@@ -144,12 +144,16 @@ const { prf, ...session } = await provider.signIn({
   session: { tier: 'fast', deviceKey, prf: { first: COFFERDAM_PRF_SALT } },
 })
 if (prf) {
-  const key = derivePrfEnvelopeKey(prf.first)
-  prf.first.fill(0)
+  try {
+    const key = derivePrfEnvelopeKey(prf.first)
+    // use key here
+  } finally {
+    prf.first.fill(0)
+  }
 }
 ```
 
-The output is a secret. It is never part of the token; take it out of the response before you log, store or pass that on, and overwrite it once used. Only the direct caller of `NativeAccountProvider.signIn` gets it: `Cofferdam.signIn`, and so the React provider, removes it from the session it returns and keeps. `prf` is absent, with no error and no second prompt, when the platform does not answer, when the signer has no `signWithPrf`, and for a `slow` session, which never asks. `WebAuthnPasskeySigner` has the method and passes the request to your authenticator as `authenticate(challenge, { prf: { first } })`; the authenticator returns the output as `extensions: { prf: { first } }` beside the assertion.
+The output is a secret. It is never part of the token; take it out of the response before you log, store or pass that on, and overwrite it once used. The request works only on `NativeAccountProvider.signIn`, called directly: `Cofferdam.signIn`, and so the React provider, keeps its answer as the current session, so it does not pass the request on and never returns an output. `prf` is absent, with no error and no extra prompt, when the platform does not answer, when the signer has no `signWithPrf`, and for a `slow` session, which never asks. `WebAuthnPasskeySigner` has the method and passes the request to your authenticator as `authenticate(challenge, { prf: { first } })`; the authenticator returns the output as `extensions: { prf: { first } }` beside the assertion, as a `Uint8Array` of 32 bytes. Your authenticator owns what it decoded those bytes from, and JavaScript cannot promise that no temporary copy is left.
 
 ## Root keys from the recovery phrase
 

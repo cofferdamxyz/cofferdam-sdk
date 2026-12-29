@@ -26,6 +26,7 @@ import { AbiCoder, concat, getBytes, hexlify, sha256 } from 'ethers'
 
 import {
   encodePasskeyConfig,
+  wipeBytes,
   type P256PublicKey,
   type PasskeyPrfRequest,
   type PasskeySignatureWithPrf,
@@ -70,7 +71,9 @@ export type WebAuthnAssertionWithExtensions = WebAuthnAssertion & {
  * and prompting the user (biometric). When `opts.prf` is given it requests the
  * PRF extension in the same assertion and returns the output in `extensions`;
  * an authenticator that ignores `opts`, or a platform without PRF, leaves
- * `extensions` out.
+ * `extensions` out. The output must be a `Uint8Array` of the SDK's own
+ * JavaScript realm, 32 bytes long: any other value counts as no answer. The
+ * adapter owns whatever it decoded the output from (strings, buffers).
  */
 export interface WebAuthnAuthenticator {
   authenticate(
@@ -292,12 +295,22 @@ export class WebAuthnPasskeySigner implements PasskeySigner {
     return encodeWebAuthnInnerSignature(assertion)
   }
 
-  /** One assertion that signs `digest` and evaluates the PRF extension: one prompt for both. */
+  /**
+   * One assertion that signs `digest` and evaluates the PRF extension: one
+   * prompt for both. An output the caller does not receive is overwritten.
+   */
   async signWithPrf(digest: Uint8Array, prf: PasskeyPrfRequest): Promise<PasskeySignatureWithPrf> {
     const assertion = await this.authenticator.authenticate(getBytes(digest), { prf })
-    const signature = encodeWebAuthnInnerSignature(assertion)
-    const first = assertion.extensions?.prf?.first
-    return first ? { signature, prf: { first } } : { signature }
+    const output = assertion.extensions?.prf
+    const first = output?.first
+    wipeBytes(output?.second)
+    try {
+      const signature = encodeWebAuthnInnerSignature(assertion)
+      return first ? { signature, prf: { first } } : { signature }
+    } catch (error) {
+      wipeBytes(first)
+      throw error
+    }
   }
 }
 

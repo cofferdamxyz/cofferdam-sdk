@@ -76,7 +76,9 @@ describe('csa1 v2 envelope', () => {
         extensions: { prf: { first: new Uint8Array(32).fill(0xa5) } },
       }),
     })
-    const att = decodeSessionAttestationV2(await signSessionAttestationV2({ signer, fields: await fields(deviceKey) }))
+    const token = await signSessionAttestationV2({ signer, fields: await fields(deviceKey) })
+    // The raw JSON: the decoder rebuilds the envelope and would hide a field it does not know.
+    const att = JSON.parse(Buffer.from(token.slice('csa1:'.length), 'base64url').toString()) as Record<string, unknown>
     expect(Object.keys(att).sort()).toEqual([
       'accountAddress', 'alg', 'appPseudonym', 'aud', 'chainId', 'cnf', 'expiresAt', 'issuedAt',
       'publicKey', 'scope', 'sig', 'tier', 'v', 'verified',
