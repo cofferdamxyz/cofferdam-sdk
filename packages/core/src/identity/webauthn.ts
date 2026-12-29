@@ -26,6 +26,7 @@ import { AbiCoder, concat, getBytes, hexlify, sha256 } from 'ethers'
 
 import {
   encodePasskeyConfig,
+  isPrfOutput,
   wipeBytes,
   type P256PublicKey,
   type PasskeyPrfRequest,
@@ -73,7 +74,8 @@ export type WebAuthnAssertionWithExtensions = WebAuthnAssertion & {
  * an authenticator that ignores `opts`, or a platform without PRF, leaves
  * `extensions` out. The output must be a `Uint8Array` of the SDK's own
  * JavaScript realm, 32 bytes long: any other value counts as no answer. The
- * adapter owns whatever it decoded the output from (strings, buffers).
+ * adapter owns whatever it decoded the output from (strings, buffers), and
+ * answers no extension it was not asked for: `sign()` does not look for one.
  */
 export interface WebAuthnAuthenticator {
   authenticate(
@@ -297,19 +299,24 @@ export class WebAuthnPasskeySigner implements PasskeySigner {
 
   /**
    * One assertion that signs `digest` and evaluates the PRF extension: one
-   * prompt for both. An output the caller does not receive is overwritten.
+   * prompt for both. A byte view the caller does not receive is overwritten.
    */
   async signWithPrf(digest: Uint8Array, prf: PasskeyPrfRequest): Promise<PasskeySignatureWithPrf> {
     const assertion = await this.authenticator.authenticate(getBytes(digest), { prf })
     const output = assertion.extensions?.prf
-    const first = output?.first
-    wipeBytes(output?.second)
+    let first: unknown
+    let second: unknown
+    let returned: Uint8Array | undefined
     try {
+      first = output?.first
+      second = output?.second
       const signature = encodeWebAuthnInnerSignature(assertion)
-      return first ? { signature, prf: { first } } : { signature }
-    } catch (error) {
-      wipeBytes(first)
-      throw error
+      if (!isPrfOutput(first)) return { signature }
+      returned = first
+      return { signature, prf: { first } }
+    } finally {
+      if (!returned) wipeBytes(first)
+      wipeBytes(second, returned)
     }
   }
 }
@@ -323,8 +330,8 @@ export function webAuthnConfig(pub: P256PublicKey): string {
 
 /**
  * A software `WebAuthnAuthenticator` that synthesises a valid assertion with a
- * held P-256 key — byte-identical to what a hardware authenticator emits, and
- * to contracts/test/helpers/authority.ts `signWebAuthn`. For tests and local
+ * held P-256 key — the format a hardware authenticator emits, and the bytes of
+ * contracts/test/helpers/authority.ts `signWebAuthn`. For tests and local
  * PoC only: there is no biometric gate and the key is in memory.
  *
  * `flags` defaults to UP|UV|BE|BS (0x1d): a synced platform passkey that did UV.

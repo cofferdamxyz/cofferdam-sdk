@@ -66,7 +66,8 @@ export interface SignInSessionRequest {
    * same prompt that signs the session. Only for a `fast` session; a `slow` one
    * never asks. `NativeAccountProvider.signIn` returns the output as
    * `SignInResponse.prf`, or leaves it out when the signer or the platform does
-   * not answer: never an error, and never a prompt more than without it.
+   * not answer: never an error, and never a prompt more than without it
+   * (a sign-in that also deploys the account asks for that separately).
    *
    * Works only on `NativeAccountProvider.signIn`: `Cofferdam.signIn` keeps its
    * answer as the current session, so it does not pass this request on.

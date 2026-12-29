@@ -194,6 +194,20 @@ describe('NativeAccountProvider.signIn with a PRF request', () => {
     expect([...first].every((b) => b === 0)).toBe(true)
   })
 
+  it('refuses and overwrites a wrong output of any signer', async () => {
+    const base = passkey().signer
+    const first = new Uint8Array(31).fill(1)
+    const signer: PasskeySigner = {
+      scheme: 'webauthn',
+      publicKey: () => base.publicKey(),
+      sign: (digest) => base.sign(digest),
+      signWithPrf: async (digest) => ({ signature: await base.sign(digest), prf: { first } }),
+    }
+    const response = await nativeProvider(signer).signIn({ session: await session() })
+    expect(response).not.toHaveProperty('prf')
+    expect(first).toEqual(new Uint8Array(31))
+  })
+
   it('reads the output once, so what it checked is what it returns', async () => {
     const good = new Uint8Array(32).fill(1)
     let reads = 0
@@ -262,6 +276,47 @@ describe('NativeAccountProvider.signIn with a PRF request', () => {
     }
   })
 
+  it('reads the session of the policy once', async () => {
+    const { signer, prompts } = passkey()
+    const request = await session()
+    let reads = 0
+    const policy = {
+      get session() {
+        return reads++ === 0 ? request : undefined
+      },
+    }
+    const response = await nativeProvider(signer).signIn(policy)
+    expect(reads).toBe(1)
+    expect(prompts).toHaveLength(1)
+    expect(hex(response.prf!.first)).toBe(KEY_HEX)
+    await expectSession(response, request)
+  })
+
+  it('reads the signer’s method once and calls it on the signer', async () => {
+    let reads = 0
+    class Vanishing {
+      readonly scheme = 'webauthn'
+      readonly inner = passkey().signer
+      publicKey() {
+        return this.inner.publicKey()
+      }
+      sign(digest: Uint8Array) {
+        return this.inner.sign(digest)
+      }
+      get signWithPrf() {
+        return reads++ === 0 ? signBoth : undefined
+      }
+    }
+    function signBoth(this: Vanishing, digest: Uint8Array, prf: { first: Uint8Array }) {
+      return this.inner.signWithPrf(digest, prf)
+    }
+    const request = await session()
+    const response = await nativeProvider(new Vanishing() as PasskeySigner).signIn({ session: request })
+    expect(reads).toBe(1)
+    expect(hex(response.prf!.first)).toBe(KEY_HEX)
+    await expectSession(response, request)
+  })
+
   it('overwrites the output when the sign-in fails after the signature', async () => {
     const { signer, answers } = passkey()
     const failing: PasskeySigner = {
@@ -315,6 +370,87 @@ describe('Cofferdam.signIn with a PRF request', () => {
       expectNoKey(kept)
       await expectSession(kept, request)
     }
+  })
+
+  it('does not ask when the request appears only at a second look', async () => {
+    const { signer, prompts } = passkey()
+    let reads = 0
+    const { prf, ...rest } = await session()
+    const request: SignInSessionRequest = {
+      ...rest,
+      get prf() {
+        return reads++ === 0 ? undefined : prf
+      },
+    }
+    const response = await wrap(nativeProvider(signer)).signIn({ policy: { session: request } })
+    expect(prompts.map((p) => p.length)).toEqual([1])
+    await expectSession(response, request)
+  })
+
+  /** An answer as a class: its tokens are getters on the prototype, `prf` is what `read` gives. */
+  function answerWith(read: () => SignInResponse['prf'], extra: object = {}): SignInResponse {
+    class WithOutput {
+      appPseudonym = 'pseudo'
+      accountAddress = ACCOUNT
+      verified = false
+      verifiedClaims = null
+      scopeKey = 'scope'
+      get sessionToken() {
+        return 'token'
+      }
+      get attestation() {
+        return 'attested'
+      }
+    }
+    const answer = Object.assign(new WithOutput(), extra)
+    return Object.defineProperty(answer, 'prf', { get: read, enumerable: true }) as SignInResponse
+  }
+
+  const PLAIN = {
+    appPseudonym: 'pseudo',
+    accountAddress: ACCOUNT,
+    verified: false,
+    verifiedClaims: null,
+    scopeKey: 'scope',
+    sessionToken: 'token',
+    attestation: 'attested',
+    note: 'kept',
+  }
+
+  it.each([
+    ['without an authority', {}],
+    ['with an authority', { authority: { kind: 'passkey', tier: 'high' } }],
+  ])('never keeps an output that appears only at a second look, %s', async (_name, extra) => {
+    let reads = 0
+    const answer = answerWith(() => (reads++ === 0 ? undefined : { first: new Uint8Array(32).fill(1) }), {
+      note: 'kept',
+      ...extra,
+    })
+    const cofferdam = wrap({ mode: 'testnet', signIn: async () => answer })
+    const response = await cofferdam.signIn()
+    expect(reads).toBe(1)
+    for (const kept of [response, cofferdam.getSession()!]) {
+      expect('prf' in kept).toBe(false)
+      expect(kept).toMatchObject({ ...PLAIN, ...extra })
+    }
+  })
+
+  it('keeps the getters of a class as values when its answer holds an output', async () => {
+    const first = new Uint8Array(32).fill(1)
+    const cofferdam = wrap({ mode: 'testnet', signIn: async () => answerWith(() => ({ first }), { note: 'kept' }) })
+    // Exactly these: nothing the provider left out appears.
+    expect({ ...(await cofferdam.signIn()) }).toStrictEqual(PLAIN)
+    expect(first).toEqual(new Uint8Array(32))
+  })
+
+  it('removes an output that is inherited', async () => {
+    const first = new Uint8Array(32).fill(1)
+    const { note: _note, ...own } = PLAIN
+    const answer = Object.assign(Object.create({ prf: { first } }) as object, own) as SignInResponse
+    const response = await wrap({ mode: 'testnet', signIn: async () => answer }).signIn()
+    expect('prf' in response).toBe(false)
+    expect(response).toStrictEqual(own)
+    expect(first).toEqual(new Uint8Array(32))
   })
 
   it('hands on a provider’s own object when there is no output in it', async () => {

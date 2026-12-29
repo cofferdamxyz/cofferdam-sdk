@@ -7,6 +7,7 @@
 
 import * as fs from 'node:fs'
 import * as path from 'node:path'
+import { runInNewContext } from 'node:vm'
 import { describe, expect, it, beforeAll } from 'vitest'
 import { p256 } from '@noble/curves/p256'
 import { keccak256, toUtf8Bytes, getBytes } from 'ethers'
@@ -139,6 +140,62 @@ describe('WebAuthn assertion encoding', () => {
       .catch((e: unknown) => e)) as Error
     expect(error.message).toContain('clientDataJSON missing')
     expect(String(error.stack)).not.toContain('a5'.repeat(32))
+    expect(first).toEqual(new Uint8Array(32))
+  })
+
+  /** What `signWithPrf` returns for these extension results. */
+  async function withPrf(prf: object) {
+    const digest = getBytes(keccak256(toUtf8Bytes('d7')))
+    const answer = await softwareWebAuthnAuthenticator(priv).authenticate(digest)
+    const signer = new WebAuthnPasskeySigner(softwareWebAuthnPublicKey(priv), {
+      authenticate: async () => ({ ...answer, extensions: { prf } }) as typeof answer,
+    })
+    return signer.signWithPrf(digest, { first: new Uint8Array(32) })
+  }
+
+  it('overwriting an unasked second output never touches the bytes it returns', async () => {
+    const same = new Uint8Array(32).fill(0xa5)
+    expect((await withPrf({ first: same, second: same })).prf!.first).toEqual(new Uint8Array(32).fill(0xa5))
+
+    // first, then second: [firstAt, firstAt + 32) and [secondAt, secondAt + 32) of one buffer of 64.
+    for (const [firstAt, secondAt] of [[0, 16], [16, 0], [0, 32], [32, 0]] as const) {
+      const all = new Uint8Array(64).fill(0xa5)
+      const first = all.subarray(firstAt, firstAt + 32)
+      const second = all.subarray(secondAt, secondAt + 32)
+      expect((await withPrf({ first, second })).prf!.first).toBe(first)
+      const expected = Array.from({ length: 64 }, (_, i) =>
+        i >= secondAt && i < secondAt + 32 && !(i >= firstAt && i < firstAt + 32) ? 0 : 0xa5,
+      )
+      expect([...all]).toEqual(expected)
+    }
+
+    // A view inside the output and one around it.
+    const around = new Uint8Array(64).fill(0xa5)
+    const middle = around.subarray(16, 48)
+    await withPrf({ first: middle, second: middle.subarray(8, 16) })
+    expect([...around]).toEqual(Array.from({ length: 64 }, () => 0xa5))
+    await withPrf({ first: middle, second: around })
+    expect([...around]).toEqual(Array.from({ length: 64 }, (_, i) => (i >= 16 && i < 48 ? 0xa5 : 0)))
+  })
+
+  it('signWithPrf returns only 32 bytes of its own realm, and overwrites any other byte view', async () => {
+    const foreign = runInNewContext('new Uint8Array(32).fill(1)') as Uint8Array
+    for (const first of [new Uint8Array(31).fill(1), foreign]) {
+      expect(await withPrf({ first })).not.toHaveProperty('prf')
+      expect([...first].every((b) => b === 0)).toBe(true)
+    }
+    expect(await withPrf({ first: 'k'.repeat(32) })).not.toHaveProperty('prf')
+  })
+
+  it('signWithPrf overwrites the output when reading the second one throws', async () => {
+    const first = new Uint8Array(32).fill(0xa5)
+    const prf = {
+      first,
+      get second(): Uint8Array {
+        throw new Error('no second')
+      },
+    }
+    await expect(withPrf(prf)).rejects.toThrow('no second')
     expect(first).toEqual(new Uint8Array(32))
   })
 })

@@ -91,6 +91,7 @@ import {
   encodePasskeyConfig,
   type PasskeyPrfRequest,
   type PasskeySigner,
+  isPrfOutput,
   wipeBytes,
   type P256PublicKey,
 } from '../identity/passkey.js'
@@ -544,7 +545,8 @@ export class NativeAccountProvider implements CofferdamProvider {
     // Read once, before the first await: the token's tier and the decision to
     // ask for the PRF output come from the same copy, whatever the caller does
     // to its object meanwhile.
-    const session = policy.session ? readSessionRequest(policy.session) : undefined
+    const requested = policy.session
+    const session = requested ? readSessionRequest(requested) : undefined
     // Secret: it goes only into the returned `prf` field.
     let prfFirst: Uint8Array | undefined
     try {
@@ -665,7 +667,9 @@ export class NativeAccountProvider implements CofferdamProvider {
     onPrf: (first: Uint8Array) => void,
   ): PasskeySigner {
     const signer = this.signer
-    if (!request || !signer.signWithPrf) return signer
+    if (!request) return signer
+    const signWithPrf = signer.signWithPrf?.bind(signer)
+    if (!signWithPrf) return signer
     return {
       publicKey: () => signer.publicKey(),
       // Read when the token code reads it, after signing, as on the signer itself.
@@ -673,12 +677,13 @@ export class NativeAccountProvider implements CofferdamProvider {
         return signer.scheme ?? 'p256'
       },
       sign: async (digest) => {
-        const { signature, prf } = await signer.signWithPrf!(digest, request)
-        const first: unknown = prf?.first
-        // Anything but 32 bytes is not a PRF output: treated as no answer.
-        if (first instanceof Uint8Array && first.length === 32) onPrf(first)
+        const answer = await signWithPrf(digest, request)
+        const output = answer.prf
+        const first: unknown = output?.first
+        // Anything else is not a PRF output: treated as no answer.
+        if (isPrfOutput(first)) onPrf(first)
         else wipeBytes(first)
-        return signature
+        return answer.signature
       },
     }
   }
@@ -1368,7 +1373,11 @@ function sleep(ms: number): Promise<void> {
 function readSessionRequest(request: SignInSessionRequest): SignInSessionRequest {
   const { tier, deviceKey, audience, ttlMs } = request
   const prf = tier === 'fast' ? request.prf : undefined
-  return { tier, deviceKey, audience, ttlMs, prf: prf && { first: Uint8Array.from(prf.first) } }
+  // `satisfies`: a field the type gains must be named here too.
+  return { tier, deviceKey, audience, ttlMs, prf: prf && { first: Uint8Array.from(prf.first) } } satisfies Record<
+    keyof SignInSessionRequest,
+    unknown
+  >
 }
 
 function encodeSessionToken(payload: object): string {

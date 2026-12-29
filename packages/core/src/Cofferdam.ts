@@ -22,21 +22,51 @@ import type {
   PasskeyEnrollmentResult,
   SignInPolicy,
   SignInResponse,
+  SignInSessionRequest,
 } from './types.js'
 
 /** The policy a provider gets from `Cofferdam.signIn`; the caller's object is left as it is. */
 function withoutPrfRequest(policy: SignInPolicy): SignInPolicy {
-  if (!policy.session?.prf) return policy
-  const { tier, deviceKey, audience, ttlMs } = policy.session
-  return { ...policy, session: { tier, deviceKey, audience, ttlMs } }
+  const requested = policy.session
+  if (!requested || !('prf' in requested)) return policy
+  const { tier, deviceKey, audience, ttlMs } = requested
+  // `satisfies`: a field the type gains must be named here too.
+  const session = { tier, deviceKey, audience, ttlMs } satisfies Record<
+    Exclude<keyof SignInSessionRequest, 'prf'>,
+    unknown
+  >
+  return { ...policy, session }
 }
 
-/** The provider's own answer, or a copy without the PRF output if one came unasked. */
+/** Every field of a sign-in answer but `prf`. The type check fails when one is missing. */
+const ANSWER_FIELDS = Object.keys({
+  appPseudonym: true,
+  accountAddress: true,
+  verified: true,
+  verifiedClaims: true,
+  scopeKey: true,
+  sessionToken: true,
+  attestation: true,
+  authority: true,
+  migrationStatus: true,
+  accountDeployed: true,
+  upgrade: true,
+} satisfies Record<Exclude<keyof SignInResponse, 'prf'>, true>)
+
+/**
+ * The provider's own answer when it has no `prf` property. With one, whatever
+ * it holds, a copy without it: each other field read once, inherited ones too.
+ */
 function withoutPrfOutput(response: SignInResponse): SignInResponse {
-  if (!response.prf) return response
-  const { prf, ...rest } = response
-  wipeBytes(prf?.first)
-  return rest
+  if (!('prf' in response)) return response
+  const output = response.prf
+  wipeBytes(output?.first)
+  const answer = response as unknown as Record<string, unknown>
+  const rest: Record<string, unknown> = {}
+  for (const name of new Set([...ANSWER_FIELDS, ...Object.keys(response)])) {
+    if (name !== 'prf' && name in response) rest[name] = answer[name]
+  }
+  return rest as unknown as SignInResponse
 }
 
 export class Cofferdam {
@@ -77,7 +107,10 @@ export class Cofferdam {
    * The answer stays in memory as the current session, so it never carries a
    * passkey's PRF output (`SignInResponse.prf`). `policy.session.prf` is not
    * passed on, so the passkey is not asked: the request works only on
-   * `NativeAccountProvider.signIn`, called directly.
+   * `NativeAccountProvider.signIn`, called directly. An output a provider
+   * answers anyway is removed. That guards against a mistake, not against the
+   * provider: it is code you chose, and it can keep an output for itself or
+   * answer differently to every question.
    */
   async signIn(opts?: { policy?: SignInPolicy | undefined }): Promise<SignInResponse> {
     const policy: SignInPolicy = {

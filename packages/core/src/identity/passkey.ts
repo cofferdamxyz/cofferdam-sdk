@@ -59,12 +59,25 @@ export interface PasskeyPrfOutput {
   first: Uint8Array
 }
 
+/** The one check for a PRF output: 32 bytes in a `Uint8Array` of this JavaScript realm. */
+export function isPrfOutput(value: unknown): value is Uint8Array {
+  return value instanceof Uint8Array && value.length === 32
+}
+
 /**
  * Overwrite a PRF output nobody will receive. Takes whatever an authenticator
- * answered: any byte view is cleared, everything else is left alone.
+ * answered: a byte view is cleared, anything else (a string, a list of numbers,
+ * a bare `ArrayBuffer`) is left alone. Bytes that `keep` shares with the view
+ * stay, because a caller still receives those.
  */
-export function wipeBytes(value: unknown): void {
-  if (ArrayBuffer.isView(value)) new Uint8Array(value.buffer, value.byteOffset, value.byteLength).fill(0)
+export function wipeBytes(value: unknown, keep?: Uint8Array): void {
+  if (!ArrayBuffer.isView(value)) return
+  const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+  const shared = keep?.buffer === value.buffer
+  const from = shared ? Math.max(0, keep.byteOffset - value.byteOffset) : 0
+  const to = shared ? Math.max(0, keep.byteOffset + keep.byteLength - value.byteOffset) : 0
+  bytes.subarray(0, from).fill(0)
+  bytes.subarray(to).fill(0)
 }
 
 /** What `PasskeySigner.signWithPrf` answers. */
