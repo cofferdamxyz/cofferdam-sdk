@@ -73,9 +73,11 @@ export type WebAuthnAssertionWithExtensions = WebAuthnAssertion & {
  * PRF extension in the same assertion and returns the output in `extensions`;
  * an authenticator that ignores `opts`, or a platform without PRF, leaves
  * `extensions` out. The output must be a `Uint8Array` of the SDK's own
- * JavaScript realm, 32 bytes long: any other value counts as no answer. The
- * adapter owns whatever it decoded the output from (strings, buffers), and
- * answers no extension it was not asked for: `sign()` does not look for one.
+ * JavaScript realm, 32 bytes long, and a fresh one for each answer, because the
+ * SDK or the caller overwrites it: any other value, or one that is all zero,
+ * counts as no answer. The adapter owns whatever it decoded the output from
+ * (strings, buffers), and answers no extension it was not asked for: `sign()`
+ * does not look for one.
  */
 export interface WebAuthnAuthenticator {
   authenticate(
@@ -366,13 +368,14 @@ export function softwareWebAuthnAuthenticator(
       const messageHash = getBytes(sha256(base))
 
       const sig = p256.sign(messageHash, privateKey)
+      const prf = authOpts?.prf
       // Return DER, matching what real authenticators emit (the encoder
       // re-normalises s and extracts r/s).
       return {
         authenticatorData,
         clientDataJSON,
         signature: sig.toDERRawBytes(),
-        ...(authOpts?.prf ? { extensions: { prf: { first: softwarePrf(privateKey, authOpts.prf.first) } } } : {}),
+        ...(prf ? { extensions: { prf: { first: softwarePrf(privateKey, prf.first) } } } : {}),
       }
     },
   }

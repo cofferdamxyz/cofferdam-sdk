@@ -187,6 +187,27 @@ describe('WebAuthn assertion encoding', () => {
     expect(await withPrf({ first: 'k'.repeat(32) })).not.toHaveProperty('prf')
   })
 
+  it('a view whose buffer was transferred away is no answer, never an error', async () => {
+    const gone = <T extends ArrayBufferView>(view: T): T => {
+      structuredClone(view.buffer, { transfer: [view.buffer as ArrayBuffer] })
+      return view
+    }
+    const good = new Uint8Array(32).fill(0xa5)
+    for (const view of [() => new Uint8Array(32).fill(1), () => new DataView(new ArrayBuffer(32))]) {
+      expect(await withPrf({ first: gone(view()) })).not.toHaveProperty('prf')
+      expect((await withPrf({ first: good, second: gone(view()) })).prf!.first).toBe(good)
+    }
+  })
+
+  it('an output that was already overwritten and is answered again is no answer', async () => {
+    const first = new Uint8Array(32).fill(0xa5)
+    expect((await withPrf({ first })).prf!.first).toBe(first)
+    first.fill(0)
+    expect(await withPrf({ first })).not.toHaveProperty('prf')
+    first[31] = 1
+    expect((await withPrf({ first })).prf!.first).toBe(first)
+  })
+
   it('signWithPrf overwrites the output when reading the second one throws', async () => {
     const first = new Uint8Array(32).fill(0xa5)
     const prf = {

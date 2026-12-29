@@ -59,9 +59,13 @@ export interface PasskeyPrfOutput {
   first: Uint8Array
 }
 
-/** The one check for a PRF output: 32 bytes in a `Uint8Array` of this JavaScript realm. */
+/**
+ * The one check for a PRF output: 32 bytes in a `Uint8Array` of this JavaScript
+ * realm, not all zero. Zeros are an array that was already overwritten and
+ * handed out again, and a key derived from them would be one anybody knows.
+ */
 export function isPrfOutput(value: unknown): value is Uint8Array {
-  return value instanceof Uint8Array && value.length === 32
+  return value instanceof Uint8Array && value.length === 32 && value.some((byte) => byte !== 0)
 }
 
 /**
@@ -72,7 +76,12 @@ export function isPrfOutput(value: unknown): value is Uint8Array {
  */
 export function wipeBytes(value: unknown, keep?: Uint8Array): void {
   if (!ArrayBuffer.isView(value)) return
-  const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+  let bytes: Uint8Array
+  try {
+    bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength)
+  } catch {
+    return // a detached buffer: its bytes were transferred away, there is nothing here
+  }
   const shared = keep?.buffer === value.buffer
   const from = shared ? Math.max(0, keep.byteOffset - value.byteOffset) : 0
   const to = shared ? Math.max(0, keep.byteOffset + keep.byteLength - value.byteOffset) : 0

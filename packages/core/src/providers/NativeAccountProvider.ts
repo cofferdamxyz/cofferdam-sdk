@@ -1373,8 +1373,13 @@ function sleep(ms: number): Promise<void> {
 function readSessionRequest(request: SignInSessionRequest): SignInSessionRequest {
   const { tier, deviceKey, audience, ttlMs } = request
   const prf = tier === 'fast' ? request.prf : undefined
+  const salt: unknown = prf?.first
+  // Anything else would be turned into other bytes, and so into another key.
+  if (prf && !(salt instanceof Uint8Array)) {
+    throw new Error('[cofferdam-sdk] session.prf.first must be a Uint8Array.')
+  }
   // `satisfies`: a field the type gains must be named here too.
-  return { tier, deviceKey, audience, ttlMs, prf: prf && { first: Uint8Array.from(prf.first) } } satisfies Record<
+  return { tier, deviceKey, audience, ttlMs, prf: salt instanceof Uint8Array ? { first: Uint8Array.from(salt) } : undefined } satisfies Record<
     keyof SignInSessionRequest,
     unknown
   >

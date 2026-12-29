@@ -256,7 +256,8 @@ export interface SignInResponse {
    * the passkey answered. SECRET, and only for the direct caller of
    * `NativeAccountProvider.signIn`: take it out before you log, store or pass
    * on this response, and overwrite it once used. It is in no token, and
-   * `Cofferdam.signIn` never returns or keeps it.
+   * `Cofferdam.signIn` never returns or keeps it: it removes the field from an
+   * answer that has one, and overwrites the array itself.
    */
   prf?: PasskeyPrfOutput | undefined
 

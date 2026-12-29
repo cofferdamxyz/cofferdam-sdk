@@ -276,6 +276,17 @@ describe('NativeAccountProvider.signIn with a PRF request', () => {
     }
   })
 
+  it.each([
+    ['text', 'ab12'],
+    ['a bare ArrayBuffer', new ArrayBuffer(32)],
+    ['nothing', undefined],
+  ])('refuses %s as the salt before it asks the passkey', async (_name, first) => {
+    const { signer, prompts } = passkey()
+    const request = await session({ prf: { first: first as unknown as Uint8Array } })
+    await expect(nativeProvider(signer).signIn({ session: request })).rejects.toThrow('must be a Uint8Array')
+    expect(prompts).toEqual([])
+  })
+
   it('reads the session of the policy once', async () => {
     const { signer, prompts } = passkey()
     const request = await session()
