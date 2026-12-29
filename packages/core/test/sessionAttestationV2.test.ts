@@ -66,6 +66,26 @@ describe('csa1 v2 envelope', () => {
     }
   })
 
+  it('holds only its own fields, whatever extensions the passkey answers with', async () => {
+    const deviceKey = SoftwareDeviceKeySigner.generate()
+    const priv = new Uint8Array(32).fill(7)
+    const software = softwareWebAuthnAuthenticator(priv)
+    const signer = new WebAuthnPasskeySigner(softwareWebAuthnPublicKey(priv), {
+      authenticate: async (challenge) => ({
+        ...(await software.authenticate(challenge)),
+        extensions: { prf: { first: new Uint8Array(32).fill(0xa5) } },
+      }),
+    })
+    const token = await signSessionAttestationV2({ signer, fields: await fields(deviceKey) })
+    // The raw JSON: the decoder rebuilds the envelope and would hide a field it does not know.
+    const att = JSON.parse(Buffer.from(token.slice('csa1:'.length), 'base64url').toString()) as Record<string, unknown>
+    expect(Object.keys(att).sort()).toEqual([
+      'accountAddress', 'alg', 'appPseudonym', 'aud', 'chainId', 'cnf', 'expiresAt', 'issuedAt',
+      'publicKey', 'scope', 'sig', 'tier', 'v', 'verified',
+    ])
+    expect(att.sig).not.toContain('a5'.repeat(32))
+  })
+
   it('is refused by the v1 verifier, so an old gate never accepts it unbound', async () => {
     const deviceKey = SoftwareDeviceKeySigner.generate()
     const token = await signSessionAttestationV2({

@@ -115,6 +115,9 @@ export {
   signP256Digest,
   verifyP256Digest,
   type PasskeySigner,
+  type PasskeyPrfRequest,
+  type PasskeyPrfOutput,
+  type PasskeySignatureWithPrf,
   type PasskeySignatureScheme,
   type P256PublicKey,
 } from './identity/passkey.js'
@@ -131,6 +134,8 @@ export {
   base64urlToBytes,
   bytesToBase64url,
   type WebAuthnAssertion,
+  type WebAuthnAssertionWithExtensions,
+  type WebAuthnAuthenticateOptions,
   type WebAuthnAuthenticator,
   type DecodedWebAuthnAuth,
 } from './identity/webauthn.js'

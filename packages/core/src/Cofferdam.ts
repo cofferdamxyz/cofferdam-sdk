@@ -12,6 +12,7 @@ import {
   nextMigrationStatus,
   PasskeyUpgradeUnsupportedError,
 } from './identity/authority.js'
+import { wipeBytes } from './identity/passkey.js'
 import { MockProvider } from './providers/MockProvider.js'
 import type {
   CofferdamConfig,
@@ -21,7 +22,62 @@ import type {
   PasskeyEnrollmentResult,
   SignInPolicy,
   SignInResponse,
+  SignInSessionRequest,
 } from './types.js'
+
+/**
+ * The policy a provider gets from `Cofferdam.signIn`. A session request that has
+ * a `prf` property, whatever it holds, is rebuilt from its named fields without
+ * it; `audience` and `ttlMs` are then present, as `undefined` when not given.
+ * One without it is passed on as the caller's own object. Never changes the
+ * caller's object.
+ */
+function withoutPrfRequest(policy: SignInPolicy): SignInPolicy {
+  const requested = policy.session
+  if (!requested || !('prf' in requested)) return policy
+  const { tier, deviceKey, audience, ttlMs } = requested
+  // `satisfies`: a field the type gains must be named here too.
+  const session = { tier, deviceKey, audience, ttlMs } satisfies Record<
+    Exclude<keyof SignInSessionRequest, 'prf'>,
+    unknown
+  >
+  return { ...policy, session }
+}
+
+/** Every field of a sign-in answer but `prf`. The type check fails when one is missing. */
+const ANSWER_FIELDS = Object.keys({
+  appPseudonym: true,
+  accountAddress: true,
+  verified: true,
+  verifiedClaims: true,
+  scopeKey: true,
+  sessionToken: true,
+  attestation: true,
+  authority: true,
+  migrationStatus: true,
+  accountDeployed: true,
+  upgrade: true,
+} satisfies Record<Exclude<keyof SignInResponse, 'prf'>, true>)
+
+/**
+ * The provider's own answer when it has no `prf` property. With one, whatever
+ * it holds, a plain object without it: every named field, inherited or not, and
+ * the extra fields that are own and enumerable, each read once. The prototype,
+ * symbol keys and other extra fields are not carried over; nested objects are
+ * shared. Only the `prf` property is looked at, and only now: an output in
+ * another field, or one added to the answer later, is not removed.
+ */
+function withoutPrfOutput(response: SignInResponse): SignInResponse {
+  if (!('prf' in response)) return response
+  const output = response.prf
+  wipeBytes(output?.first)
+  const answer = response as unknown as Record<string, unknown>
+  const rest: Record<string, unknown> = {}
+  for (const name of new Set([...ANSWER_FIELDS, ...Object.keys(response)])) {
+    if (name !== 'prf' && name in response) rest[name] = answer[name]
+  }
+  return rest as unknown as SignInResponse
+}
 
 export class Cofferdam {
   readonly scope: string
@@ -57,13 +113,21 @@ export class Cofferdam {
    * Begin a sign-in flow. In α-1 this resolves in-process via the MockProvider;
    * in later phases it opens the Cofferdam mobile app via deep-link and waits
    * for the return callback.
+   *
+   * The answer stays in memory as the current session, so a passkey's PRF
+   * output does not belong in it (`SignInResponse.prf`). A `policy.session.prf`
+   * that is there when this is called is not passed on: the request works only
+   * on `NativeAccountProvider.signIn`, called directly. A `prf` property that an
+   * answer arrives with is removed, and its array overwritten. That covers one
+   * mistake, not every one: the rules a provider has to keep are at
+   * `CofferdamProvider.signIn`, and the SDK does not check them.
    */
   async signIn(opts?: { policy?: SignInPolicy | undefined }): Promise<SignInResponse> {
     const policy: SignInPolicy = {
       ...this.defaultPolicy,
       ...(opts?.policy ?? {}),
     }
-    const result = await this.provider.signIn(policy)
+    const result = withoutPrfOutput(await this.provider.signIn(withoutPrfRequest(policy)))
     this.currentSession = await this.withUpgradeDirective(result, policy)
     return this.currentSession
   }

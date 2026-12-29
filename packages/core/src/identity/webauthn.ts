@@ -19,11 +19,18 @@
 // platform SDK.
 
 import { p256 } from '@noble/curves/p256'
+import { hmac } from '@noble/hashes/hmac'
+import { sha256 as nobleSha256 } from '@noble/hashes/sha256'
+import { utf8ToBytes } from '@noble/hashes/utils'
 import { AbiCoder, concat, getBytes, hexlify, sha256 } from 'ethers'
 
 import {
   encodePasskeyConfig,
+  isPrfOutput,
+  wipeBytes,
   type P256PublicKey,
+  type PasskeyPrfRequest,
+  type PasskeySignatureWithPrf,
   type PasskeySigner,
   type PasskeySignatureScheme,
 } from './passkey.js'
@@ -42,14 +49,49 @@ export interface WebAuthnAssertion {
   signature: string | Uint8Array
 }
 
+/** Extension inputs for one assertion. */
+export interface WebAuthnAuthenticateOptions {
+  /** Evaluate the PRF extension over `first` (raw bytes; the adapter encodes them for its platform). */
+  prf?: PasskeyPrfRequest | undefined
+}
+
+/**
+ * An assertion and what its extensions answered. `extensions` stands beside
+ * the signed fields, and `encodeWebAuthnInnerSignature` never reads it: a PRF
+ * output belongs there and in no other field.
+ */
+export type WebAuthnAssertionWithExtensions = WebAuthnAssertion & {
+  /** `prf` holds `clientExtensionResults.prf.results` as bytes. SECRET, see `PasskeyPrfOutput`. */
+  extensions?: { prf?: { first: Uint8Array; second?: Uint8Array | undefined } | undefined } | undefined
+}
+
 /**
  * The injected ceremony seam. An implementation performs a WebAuthn assertion
  * (`get`) over `challenge` (the 32-byte tx digest) and returns the response.
  * The browser/native adapter is responsible for selecting the right credential
- * and prompting the user (biometric).
+ * and prompting the user (biometric). When `opts.prf` is given it requests the
+ * PRF extension in the same assertion and returns the output in `extensions`;
+ * an authenticator that ignores `opts`, or a platform without PRF, leaves
+ * `extensions` out. The output must be a `Uint8Array` of the SDK's own
+ * JavaScript realm (a subclass such as Node's `Buffer` is one), 32 bytes long
+ * and not all zero: anything else counts as no answer.
+ *
+ * Rules for an adapter that the SDK does not check:
+ *   - Answer with a fresh array each time: the SDK or the caller overwrites it.
+ *   - Do not answer in shared memory (`SharedArrayBuffer`). The SDK recognises
+ *     bytes that `first` and `second` share only when both views are on the same
+ *     buffer object; otherwise clearing `second` can change `first`.
+ *   - Answer no extension that was not asked for: `sign()` does not look for
+ *     one and does not overwrite one.
+ *   - Clear what the output was decoded from (strings aside), and an output that
+ *     cannot be handed over: when reading `first` throws, the SDK does not
+ *     reach `second`.
  */
 export interface WebAuthnAuthenticator {
-  authenticate(challenge: Uint8Array): Promise<WebAuthnAssertion>
+  authenticate(
+    challenge: Uint8Array,
+    opts?: WebAuthnAuthenticateOptions,
+  ): Promise<WebAuthnAssertionWithExtensions>
 }
 
 // ── base64url ────────────────────────────────────────────────────────────────
@@ -264,6 +306,33 @@ export class WebAuthnPasskeySigner implements PasskeySigner {
     const assertion = await this.authenticator.authenticate(getBytes(digest))
     return encodeWebAuthnInnerSignature(assertion)
   }
+
+  /**
+   * One assertion that signs `digest` and evaluates the PRF extension: one
+   * prompt for both. A byte view that was read and that the caller does not
+   * receive is overwritten: a refused `first`, `second` outside the bytes it
+   * shares with the returned `first`, and both when the encoding fails. Not
+   * overwritten: a string, a list of numbers or a bare `ArrayBuffer`, and a
+   * `second` that was never read because reading `first` threw.
+   */
+  async signWithPrf(digest: Uint8Array, prf: PasskeyPrfRequest): Promise<PasskeySignatureWithPrf> {
+    const assertion = await this.authenticator.authenticate(getBytes(digest), { prf })
+    const output = assertion.extensions?.prf
+    let first: unknown
+    let second: unknown
+    let returned: Uint8Array | undefined
+    try {
+      first = output?.first
+      second = output?.second
+      const signature = encodeWebAuthnInnerSignature(assertion)
+      if (!isPrfOutput(first)) return { signature }
+      returned = first
+      return { signature, prf: { first } }
+    } finally {
+      if (!returned) wipeBytes(first)
+      wipeBytes(second, returned)
+    }
+  }
 }
 
 /** Convenience: the account authority config for a WebAuthn pubkey. */
@@ -275,11 +344,14 @@ export function webAuthnConfig(pub: P256PublicKey): string {
 
 /**
  * A software `WebAuthnAuthenticator` that synthesises a valid assertion with a
- * held P-256 key — byte-identical to what a hardware authenticator emits, and
- * to contracts/test/helpers/authority.ts `signWebAuthn`. For tests and local
- * PoC only: there is no biometric gate and the key is in memory.
+ * held P-256 key, in the format a hardware authenticator emits. For tests and
+ * local PoC only: there is no biometric gate and the key is in memory.
  *
  * `flags` defaults to UP|UV|BE|BS (0x1d): a synced platform passkey that did UV.
+ *
+ * Asked for the PRF extension, it answers like a client over CTAP2 hmac-secret:
+ * `HMAC-SHA-256(secret, SHA-256("WebAuthn PRF" || 0x00 || first))`, where the
+ * secret is derived from `privateKey`, so the same passkey always answers the same.
  */
 export function softwareWebAuthnAuthenticator(
   privateKey: Uint8Array,
@@ -289,7 +361,7 @@ export function softwareWebAuthnAuthenticator(
   const origin = opts.origin ?? `https://${rpId}`
   const flags = opts.flags ?? 0x1d
   return {
-    async authenticate(challenge: Uint8Array): Promise<WebAuthnAssertion> {
+    async authenticate(challenge, authOpts): Promise<WebAuthnAssertionWithExtensions> {
       const clientDataJSON =
         `{"type":"webauthn.get","challenge":"${bytesToBase64url(challenge)}",` +
         `"origin":"${origin}","crossOrigin":false}`
@@ -307,15 +379,23 @@ export function softwareWebAuthnAuthenticator(
       const messageHash = getBytes(sha256(base))
 
       const sig = p256.sign(messageHash, privateKey)
+      const prf = authOpts?.prf
       // Return DER, matching what real authenticators emit (the encoder
       // re-normalises s and extracts r/s).
       return {
         authenticatorData,
         clientDataJSON,
         signature: sig.toDERRawBytes(),
+        ...(prf ? { extensions: { prf: { first: softwarePrf(privateKey, prf.first) } } } : {}),
       }
     },
   }
+}
+
+function softwarePrf(privateKey: Uint8Array, first: Uint8Array): Uint8Array {
+  const secret = hmac(nobleSha256, privateKey, utf8ToBytes('cofferdam-software-prf-v1'))
+  const salt = nobleSha256.create().update(utf8ToBytes('WebAuthn PRF\0')).update(first).digest()
+  return hmac(nobleSha256, secret, salt)
 }
 
 /** Derive `{qx, qy}` directly from a P-256 private scalar (software-key helper). */
