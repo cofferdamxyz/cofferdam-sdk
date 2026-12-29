@@ -18,6 +18,7 @@ import {
   softwareWebAuthnAuthenticator,
   softwareWebAuthnPublicKey,
   encodeWebAuthnInnerSignature,
+  verifyWebAuthnAssertion,
   p256PublicKeyFromDer,
   derSignatureToRS,
   encodePasskeyConfig,
@@ -75,6 +76,46 @@ describe('WebAuthn assertion encoding', () => {
     der.set(point, SPKI_PREFIX.length)
     const pub = p256PublicKeyFromDer(der)
     expect(pub).toEqual(softwareWebAuthnPublicKey(priv))
+  })
+
+  // Computed with Python's hmac and hashlib, not with this code:
+  // HMAC(HMAC(07 x 32, "cofferdam-software-prf-v1"), SHA-256("WebAuthn PRF" || 00 || 11 x 32)).
+  const PRF_VECTOR = 'fd0fdafb93e054bebf42d961cd3bae42063b62b33d0970288e10bcdec7f8c863'
+
+  it('the software passkey answers the PRF extension only when asked, by the WebAuthn construction', async () => {
+    const authn = softwareWebAuthnAuthenticator(new Uint8Array(32).fill(7))
+    const challenge = getBytes(keccak256(toUtf8Bytes('d3')))
+    const asked = await authn.authenticate(challenge, { prf: { first: new Uint8Array(32).fill(0x11) } })
+    expect(Buffer.from(asked.extensions!.prf!.first).toString('hex')).toBe(PRF_VECTOR)
+    expect(await authn.authenticate(challenge)).not.toHaveProperty('extensions')
+    expect(await authn.authenticate(challenge, {})).not.toHaveProperty('extensions')
+  })
+
+  it('the encoded signature ignores the extensions', async () => {
+    const assertion = await softwareWebAuthnAuthenticator(priv).authenticate(getBytes(keccak256(toUtf8Bytes('d4'))))
+    const withPrf = { ...assertion, extensions: { prf: { first: new Uint8Array(32).fill(0xa5) } } }
+    expect(encodeWebAuthnInnerSignature(withPrf)).toBe(encodeWebAuthnInnerSignature(assertion))
+  })
+
+  it('WebAuthnPasskeySigner.sign asks for no extension; signWithPrf asks once and returns both', async () => {
+    const calls: unknown[][] = []
+    const inner = softwareWebAuthnAuthenticator(priv)
+    const signer = new WebAuthnPasskeySigner(softwareWebAuthnPublicKey(priv), {
+      authenticate: (...args) => {
+        calls.push(args)
+        return inner.authenticate(...args)
+      },
+    })
+    const digest = getBytes(keccak256(toUtf8Bytes('d5')))
+    await signer.sign(digest)
+    expect(calls).toEqual([[digest]])
+
+    const first = new Uint8Array(32).fill(0x11)
+    const out = await signer.signWithPrf(digest, { first })
+    expect(calls).toHaveLength(2)
+    expect(calls[1]).toEqual([digest, { prf: { first } }])
+    expect(verifyWebAuthnAssertion(out.signature, digest, softwareWebAuthnPublicKey(priv))).toBe(true)
+    expect(out.prf!.first).toHaveLength(32)
   })
 })
 

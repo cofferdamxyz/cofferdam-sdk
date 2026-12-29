@@ -43,6 +43,30 @@ export interface P256PublicKey {
  */
 export type PasskeySignatureScheme = 'p256' | 'webauthn'
 
+/** Input of the WebAuthn PRF extension: what the passkey evaluates in the same prompt that signs. */
+export interface PasskeyPrfRequest {
+  /** `extensions.prf.eval.first`: the caller's fixed salt. Public, not a secret. */
+  first: Uint8Array
+}
+
+/**
+ * Output of the WebAuthn PRF extension. SECRET: key material only the passkey
+ * can reproduce. Never put it in a token, a log, an error text or a stored
+ * session; overwrite it (`first.fill(0)`) once the key derived from it is in use.
+ */
+export interface PasskeyPrfOutput {
+  /** `clientExtensionResults.prf.results.first`: 32 bytes. */
+  first: Uint8Array
+}
+
+/** What `PasskeySigner.signWithPrf` answers. */
+export interface PasskeySignatureWithPrf {
+  /** The same value `sign()` returns. */
+  signature: string
+  /** Absent when the authenticator did not evaluate the PRF: not an error. */
+  prf?: PasskeyPrfOutput | undefined
+}
+
 /**
  * The signing seam for the native AA passkey authority. Implementations hold
  * (or gate access to) a P-256 private key and produce raw `r || s` signatures
@@ -56,6 +80,11 @@ export interface PasskeySigner {
    * string with low-s normalisation (as `PasskeyAuthority` requires).
    */
   sign(digest: Uint8Array): Promise<string>
+  /**
+   * Sign `digest` as `sign()` does and evaluate the WebAuthn PRF extension in
+   * the same prompt. Optional: a signer without it signs in without a PRF output.
+   */
+  signWithPrf?(digest: Uint8Array, prf: PasskeyPrfRequest): Promise<PasskeySignatureWithPrf>
   /**
    * Format of `sign()`'s output, so callers that persist a signature (e.g. the
    * session attestation) can record how to verify it. Absent ⇒ treat as `'p256'`.

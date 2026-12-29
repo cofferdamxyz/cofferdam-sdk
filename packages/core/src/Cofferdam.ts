@@ -57,13 +57,18 @@ export class Cofferdam {
    * Begin a sign-in flow. In α-1 this resolves in-process via the MockProvider;
    * in later phases it opens the Cofferdam mobile app via deep-link and waits
    * for the return callback.
+   *
+   * The answer stays in memory as the current session, so it never carries a
+   * passkey's PRF output (`SignInResponse.prf`): a caller that needs it calls
+   * `NativeAccountProvider.signIn` itself.
    */
   async signIn(opts?: { policy?: SignInPolicy | undefined }): Promise<SignInResponse> {
     const policy: SignInPolicy = {
       ...this.defaultPolicy,
       ...(opts?.policy ?? {}),
     }
-    const result = await this.provider.signIn(policy)
+    const { prf, ...result } = await this.provider.signIn(policy)
+    prf?.first.fill(0)
     this.currentSession = await this.withUpgradeDirective(result, policy)
     return this.currentSession
   }

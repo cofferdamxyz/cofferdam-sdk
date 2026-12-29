@@ -125,6 +125,7 @@ import type {
   SignInErrorCode,
   SignInPolicy,
   SignInResponse,
+  SignInSessionRequest,
 } from '../types.js'
 
 export { SignInRejected } from './MockProvider.js'
@@ -576,6 +577,9 @@ export class NativeAccountProvider implements CofferdamProvider {
     // (workspace decision 0055): the envelope names the caller's fresh device
     // key, expires with its tier, and is useless without that key's proofs.
     let attestation: string
+    // The passkey's PRF output, when `policy.session.prf` asked for it. Secret:
+    // it goes only into the returned `prf` field.
+    let prfFirst: Uint8Array | undefined
     if (this.config.genesis.kind === 'session') {
       if (policy.session) {
         throw new Error('[cofferdam-sdk] device-bound sessions need a passkey genesis; the session-signer lane signs csa-sess1.')
@@ -585,7 +589,9 @@ export class NativeAccountProvider implements CofferdamProvider {
       const cap = SESSION_TIER_MAX_LIFETIME_MS[policy.session.tier]
       const ttlMs = Math.min(policy.session.ttlMs ?? cap, cap)
       attestation = await signSessionAttestationV2({
-        signer: this.signer,
+        signer: this.sessionSigner(policy.session, (first) => {
+          prfFirst = first
+        }),
         publicKey: await this.publicKey(),
         fields: {
           ...fields,
@@ -622,9 +628,32 @@ export class NativeAccountProvider implements CofferdamProvider {
         issuedAt,
       }),
       attestation,
+      ...(prfFirst ? { prf: { first: prfFirst } } : {}),
       authority: this.genesisDescriptor(),
       migrationStatus,
       accountDeployed: deployed,
+    }
+  }
+
+  /**
+   * The signer for one device-bound session. When a fast session asks for the
+   * PRF output and the signer can evaluate it, this is a signer made for that
+   * one call: it signs and evaluates in one prompt, hands the output to `onPrf`
+   * and gives back only the signature, so the token code never sees the output.
+   */
+  private sessionSigner(session: SignInSessionRequest, onPrf: (first: Uint8Array) => void): PasskeySigner {
+    const signer = this.signer
+    const request = session.prf
+    if (!request || session.tier !== 'fast' || !signer.signWithPrf) return signer
+    return {
+      publicKey: () => signer.publicKey(),
+      ...(signer.scheme ? { scheme: signer.scheme } : {}),
+      sign: async (digest) => {
+        const { signature, prf } = await signer.signWithPrf!(digest, request)
+        // Anything but 32 bytes is not a PRF output: treated as no answer.
+        if (prf?.first instanceof Uint8Array && prf.first.length === 32) onPrf(prf.first)
+        return signature
+      },
     }
   }
 

@@ -5,6 +5,7 @@
 // minor versions.
 
 import type { DeviceKeySigner } from './identity/deviceKey.js'
+import type { PasskeyPrfOutput, PasskeyPrfRequest } from './identity/passkey.js'
 import type { SessionTier } from './identity/sessionAttestation.js'
 
 export type NetworkMode = 'mock' | 'local' | 'testnet' | 'mainnet'
@@ -60,6 +61,14 @@ export interface SignInSessionRequest {
   audience?: string | undefined
   /** Lifetime in milliseconds, capped by the tier. Defaults to the tier's cap. */
   ttlMs?: number | undefined
+  /**
+   * Ask the passkey to evaluate the WebAuthn PRF extension over `first` in the
+   * same prompt that signs the session. Only for a `fast` session; a `slow` one
+   * never asks. `NativeAccountProvider.signIn` returns the output as
+   * `SignInResponse.prf`, or leaves it out when the signer or the platform does
+   * not answer: never an error, never a second prompt.
+   */
+  prf?: PasskeyPrfRequest | undefined
 }
 
 export interface VerifiedClaims {
@@ -237,6 +246,15 @@ export interface SignInResponse {
    * placeholder that does not verify.)
    */
   attestation: string
+
+  /**
+   * The passkey's PRF output, only when `policy.session.prf` asked for it and
+   * the passkey answered. SECRET, and only for the direct caller of
+   * `NativeAccountProvider.signIn`: take it out before you log, store or pass
+   * on this response, and overwrite it once used. It is in no token, and
+   * `Cofferdam.signIn` never returns or keeps it.
+   */
+  prf?: PasskeyPrfOutput | undefined
 
   /**
    * Authority that established this session + its tier (rev-7.7). Absent for
